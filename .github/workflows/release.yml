@@ -1,0 +1,75 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.asset_name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin_name: decia-kroma.exe
+            asset_name: decia-kroma-windows-x86_64.zip
+            archive: zip
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            bin_name: decia-kroma
+            asset_name: decia-kroma-linux-x86_64.tar.gz
+            archive: tar.gz
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            bin_name: decia-kroma
+            asset_name: decia-kroma-macos-x86_64.tar.gz
+            archive: tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            bin_name: decia-kroma
+            asset_name: decia-kroma-macos-aarch64.tar.gz
+            archive: tar.gz
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Package zip (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/pkg | Out-Null
+          $src = Get-Content src/main.rs -Raw -Encoding UTF8
+          if ($src -match '(?s)const SKILL_MD: &str = r#"(.*?)"#;') {
+            [System.IO.File]::WriteAllText("$PWD/dist/pkg/SKILL.md", $matches[1], (New-Object System.Text.UTF8Encoding($false)))
+          } else { throw "SKILL_MD not found in src/main.rs" }
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "dist/pkg/"
+          Compress-Archive -Path "dist/pkg/*" -DestinationPath "dist/${{ matrix.asset_name }}" -Force
+
+      - name: Package tar.gz (Unix)
+        if: matrix.archive == 'tar.gz'
+        run: |
+          mkdir -p dist/pkg
+          python3 -c 'import re, pathlib; s = pathlib.Path("src/main.rs").read_text(encoding="utf-8"); m = re.search(r"const SKILL_MD: &str = r#\"(.*?)\"#;", s, re.S); assert m; pathlib.Path("dist/pkg/SKILL.md").write_text(m.group(1), encoding="utf-8")'
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" dist/pkg/
+          tar -czf "dist/${{ matrix.asset_name }}" -C dist/pkg "${{ matrix.bin_name }}" SKILL.md
+
+      - name: Upload release asset
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/${{ matrix.asset_name }}

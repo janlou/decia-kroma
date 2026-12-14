@@ -1,0 +1,22 @@
+[package]
+name = "decia-kroma"
+version = "0.1.0"
+edition = "2021"
+description = "Headless, token-optimized image editing engine and MCP server for AI agents"
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
+ab_glyph = "0.2"
+rustybuzz = "0.18"
+unicode-bidi = "0.3"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+flate2 = "1.0"
+rten = "0.28"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

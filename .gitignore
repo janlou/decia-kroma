@@ -1,0 +1,12 @@
+# Build artifacts
+/target/
+**/*.rs.bk
+
+# Unpacked runtime models & generated skill schema
+*.onnx
+SKILL.md
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp

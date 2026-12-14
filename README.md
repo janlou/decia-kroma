@@ -1,0 +1,54 @@
+# Decia Kroma
+
+**Decia Kroma** (`v0.1.0`) is a lightweight, single-binary headless image editing engine and MCP server built in pure Rust for AI agents.
+
+## Key Features
+
+- **Zero-Vision Image Analysis:** Extracts dimensions, exposure/contrast stats, dominant color swatches, 8×8 edge/luminance grids, quiet-zone placement, and color/region-guided object localization without sending raw pixels through the LLM context.
+- **Smart Subject Isolation & Scaling:** Detects and isolates foreground subjects, supports in-place subject scaling/repositioning, background blur, and background replacement.
+- **Context-Aware Background Fill:** Reconstructs backgrounds seamlessly after object removal or subject repositioning.
+- **Open-Layer `.dck` Format & Pipe Editing:** Non-destructive, replayable layer pipelines with rich typography (RTL/LTR, inline style spans), shapes, blend modes, LUTs, color grading, and layer effects.
+- **Token-Optimized MCP Protocol:** Compact JSON schemas and responses designed to minimize agent token consumption.
+
+## MCP Tools
+
+| Tool | Purpose |
+| :--- | :--- |
+| `analyze` | Inspect raster images or `.dck` documents, detect subjects, and locate color/region targets. |
+| `sample` | Sample exact `#RRGGBBAA` pixel colors and region luminance stats. |
+| `edit` | Execute compact pipe-separated image editing pipelines in memory. |
+| `inspect` | List active in-memory workspace images and masks. |
+| `export` | Export workspace images or `.dck` documents to disk, with optional workspace closing. |
+
+## Showcase
+
+| Before | After | Prompt |
+| :---: | :---: | :--- |
+| <img src="assets/showcase/grandma.jpg" width="220"/> | <img src="assets/showcase/grandma_edited.jpg" width="220"/> | Make the background behind the subject black and white. |
+| <img src="assets/showcase/horse.jpg" width="220"/> | <img src="assets/showcase/horse_edited.jpg" width="220"/> | Apply warm cinematic color grading. |
+| <img src="assets/showcase/horse_type2.jpg" width="220"/> | <img src="assets/showcase/horse_type2_edited.jpg" width="220"/> | Scale the horse down to 50% anchored at the bottom and fill the background. |
+| <img src="assets/showcase/cat.jpeg" width="220"/> | <img src="assets/showcase/cat_edited.jpg" width="220"/> | Remove the watermark text at the bottom. |
+| <img src="assets/showcase/red_mug.jpg" width="220"/> | <img src="assets/showcase/red_mug_edited.jpg" width="220"/> | Remove the red mug from the table. |
+
+## Usage
+
+```bash
+# Start MCP stdio server (also creates SKILL.md next to the binary if missing)
+decia-kroma
+
+# Analyze an image to compact JSON
+decia-kroma analyze photo.jpg --subject
+
+# Run a pipe editing script
+decia-kroma run "load('photo.jpg') | auto_color('wb') | blur_bg(12) | export('out.png')"
+```
+
+## License
+
+Licensed under the [GNU General Public License v3.0](LICENSE).
+
+## Credits
+
+Embedded vision capabilities are powered by models from:
+- [ZhengPeng7/BiRefNet](https://github.com/ZhengPeng7/BiRefNet)
+- [Picsart-AI-Research/MI-GAN](https://github.com/Picsart-AI-Research/MI-GAN)
