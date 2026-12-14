@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build:
-    name: Build ${{ matrix.asset_name }}
+    name: Build ${{ matrix.asset_prefix }}-${{ github.ref_name }}.${{ matrix.ext }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -19,23 +19,23 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             bin_name: decia-kroma.exe
-            asset_name: decia-kroma-windows-x86_64.zip
-            archive: zip
+            asset_prefix: decia-kroma-windows-x86_64
+            ext: zip
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             bin_name: decia-kroma
-            asset_name: decia-kroma-linux-x86_64.tar.gz
-            archive: tar.gz
+            asset_prefix: decia-kroma-linux-x86_64
+            ext: tar.gz
           - os: macos-latest
             target: x86_64-apple-darwin
             bin_name: decia-kroma
-            asset_name: decia-kroma-macos-x86_64.tar.gz
-            archive: tar.gz
+            asset_prefix: decia-kroma-macos-x86_64
+            ext: tar.gz
           - os: macos-latest
             target: aarch64-apple-darwin
             bin_name: decia-kroma
-            asset_name: decia-kroma-macos-aarch64.tar.gz
-            archive: tar.gz
+            asset_prefix: decia-kroma-macos-aarch64
+            ext: tar.gz
 
     steps:
       - name: Checkout
@@ -50,7 +50,7 @@ jobs:
         run: cargo build --release --target ${{ matrix.target }}
 
       - name: Package zip (Windows)
-        if: matrix.archive == 'zip'
+        if: matrix.ext == 'zip'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist/pkg | Out-Null
@@ -59,17 +59,17 @@ jobs:
             [System.IO.File]::WriteAllText("$PWD/dist/pkg/SKILL.md", $matches[1], (New-Object System.Text.UTF8Encoding($false)))
           } else { throw "SKILL_MD not found in src/main.rs" }
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "dist/pkg/"
-          Compress-Archive -Path "dist/pkg/*" -DestinationPath "dist/${{ matrix.asset_name }}" -Force
+          Compress-Archive -Path "dist/pkg/*" -DestinationPath "dist/${{ matrix.asset_prefix }}-${{ github.ref_name }}.zip" -Force
 
       - name: Package tar.gz (Unix)
-        if: matrix.archive == 'tar.gz'
+        if: matrix.ext == 'tar.gz'
         run: |
           mkdir -p dist/pkg
           python3 -c 'import re, pathlib; s = pathlib.Path("src/main.rs").read_text(encoding="utf-8"); m = re.search(r"const SKILL_MD: &str = r#\"(.*?)\"#;", s, re.S); assert m; pathlib.Path("dist/pkg/SKILL.md").write_text(m.group(1), encoding="utf-8")'
           cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" dist/pkg/
-          tar -czf "dist/${{ matrix.asset_name }}" -C dist/pkg "${{ matrix.bin_name }}" SKILL.md
+          tar -czf "dist/${{ matrix.asset_prefix }}-${{ github.ref_name }}.tar.gz" -C dist/pkg "${{ matrix.bin_name }}" SKILL.md
 
       - name: Upload release asset
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/${{ matrix.asset_name }}
+          files: dist/${{ matrix.asset_prefix }}-${{ github.ref_name }}.${{ matrix.ext }}

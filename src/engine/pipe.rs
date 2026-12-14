@@ -15,6 +15,7 @@ use crate::engine::{
         scale_subject_in_place, sharpen, smart_crop, take_font_warnings, vignette, BlendMode,
         TextAlign, TextDir, TextOptions,
     },
+    psd::PsdLayer,
     segment::segment_subject,
     state::Workspace,
 };
@@ -38,6 +39,7 @@ pub struct PipeResult {
     pub warnings: Vec<String>,
 }
 
+#[derive(Clone)]
 struct ParsedStep {
     name: String,
     positional: Vec<String>,
@@ -213,13 +215,14 @@ pub fn execute_pipeline(ws: &mut Workspace, pipeline: &str) -> Result<PipeResult
                 }
             }
             "save_dck" => {
-                let img = current.as_ref().ok_or("No active image for save_dck()")?;
+                let _ = current.as_ref().ok_or("No active image for save_dck()")?;
                 let path = get_arg(&step, "path", 0)
                     .ok_or_else(|| "save_dck() requires a .dck file path".to_string())?;
-                let (w, h) = img.dimensions();
+                let (psd_layers, comp) = render_psd_layers(ws, &mut active_doc)?;
+                let (w, h) = comp.dimensions();
                 active_doc.width = w;
                 active_doc.height = h;
-                active_doc.save_to_file(path)?;
+                active_doc.save_with_psd_layers(path, &psd_layers, &comp)?;
                 exported_to = Some(path.to_string());
             }
             "update_layer" => {
@@ -519,10 +522,11 @@ pub fn execute_pipeline(ws: &mut Workspace, pipeline: &str) -> Result<PipeResult
                         .transpose()?;
                     let lower = path.to_lowercase();
                     if lower.ends_with(".dck") {
-                        let (w, h) = img.dimensions();
+                        let (psd_layers, comp) = render_psd_layers(ws, &mut active_doc)?;
+                        let (w, h) = comp.dimensions();
                         active_doc.width = w;
                         active_doc.height = h;
-                        active_doc.save_to_file(path)?;
+                        active_doc.save_with_psd_layers(path, &psd_layers, &comp)?;
                     } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
                         let rgb = DynamicImage::ImageRgba8(img.clone()).to_rgb8();
                         if let Some(target_kb) = max_kb {
@@ -635,6 +639,241 @@ fn load_asset_or_file(path: &str, doc: &mut DckDocument) -> Result<RgbaImage, St
         doc.assets.insert(path.to_string(), png);
     }
     Ok(img)
+}
+
+fn crop_tight_rgba(img: &RgbaImage) -> (i32, i32, u32, u32, Vec<u8>) {
+    let (w, h) = img.dimensions();
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    for y in 0..h {
+        for x in 0..w {
+            if img.get_pixel(x, y)[3] > 0 {
+                if x < min_x {
+                    min_x = x;
+                }
+                if y < min_y {
+                    min_y = y;
+                }
+                if x + 1 > max_x {
+                    max_x = x + 1;
+                }
+                if y + 1 > max_y {
+                    max_y = y + 1;
+                }
+            }
+        }
+    }
+    if min_x >= max_x || min_y >= max_y {
+        return (0, 0, 0, 0, Vec::new());
+    }
+    let bw = max_x - min_x;
+    let bh = max_y - min_y;
+    let mut rgba = Vec::with_capacity((bw * bh * 4) as usize);
+    for y in min_y..max_y {
+        for x in min_x..max_x {
+            let mut px = img.get_pixel(x, y).0;
+            let a = px[3];
+            if a > 0 && a < 255 {
+                let inv = 255.0 / (a as f32);
+                px[0] = (px[0] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                px[1] = (px[1] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                px[2] = (px[2] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+            }
+            rgba.extend_from_slice(&px);
+        }
+    }
+    (min_x as i32, min_y as i32, bw, bh, rgba)
+}
+
+/// Replay a DckDocument while capturing each layer's rasterized pixels for PSD export.
+pub fn render_psd_layers(
+    ws: &mut Workspace,
+    doc: &mut DckDocument,
+) -> Result<(Vec<PsdLayer>, RgbaImage), String> {
+    let mut composite: Option<RgbaImage> = None;
+    let mut psd_layers: Vec<PsdLayer> = Vec::new();
+    let layers = doc.layers.clone();
+
+    for layer in &layers {
+        let mut step = parse_step(&layer.raw)?;
+        let is_base = matches!(step.name.as_str(), "canvas" | "load");
+        let is_additive = matches!(step.name.as_str(), "rect" | "shape" | "text" | "overlay");
+
+        if is_base {
+            if layer.visible {
+                let mut no_hint = None;
+                apply_single_step(ws, &mut composite, doc, &step, &layer.raw, false, &mut no_hint)?;
+                if let Some(ref comp) = composite {
+                    let (w, h) = comp.dimensions();
+                    let l = PsdLayer {
+                        name: layer.id.clone(),
+                        left: 0,
+                        top: 0,
+                        width: w,
+                        height: h,
+                        rgba: comp.as_raw().clone(),
+                        opacity: 255,
+                        blend_key: *b"norm",
+                        visible: true,
+                        stroke: None,
+                    };
+                    if psd_layers.is_empty() {
+                        psd_layers.push(l);
+                    } else {
+                        psd_layers[0] = l;
+                    }
+                }
+            } else {
+                let mut temp: Option<RgbaImage> = None;
+                let mut no_hint = None;
+                apply_single_step(ws, &mut temp, doc, &step, &layer.raw, false, &mut no_hint)?;
+                if let Some(ref t) = temp {
+                    let (w, h) = t.dimensions();
+                    psd_layers.push(PsdLayer {
+                        name: layer.id.clone(),
+                        left: 0,
+                        top: 0,
+                        width: w,
+                        height: h,
+                        rgba: t.as_raw().clone(),
+                        opacity: 255,
+                        blend_key: *b"norm",
+                        visible: false,
+                        stroke: None,
+                    });
+                }
+            }
+        } else if is_additive {
+            let (cw, ch) = composite
+                .as_ref()
+                .ok_or_else(|| format!("No active canvas for layer '{}'", layer.id))?
+                .dimensions();
+
+            if step.named.get("pos").map(|s| s == "quiet_zone").unwrap_or(false) {
+                if let Some(ref comp) = composite {
+                    let qz = analyze_rgba("tmp".to_string(), comp, None).quiet_zone;
+                    step.named.insert("pos".to_string(), qz);
+                }
+            }
+
+            let mut psd_opacity = 255u8;
+            let mut psd_blend = *b"norm";
+            let mut psd_stroke: Option<([u8; 4], f32)> = None;
+            let mut layer_step = step.clone();
+            if step.name == "overlay" && !step.named.contains_key("mask") {
+                if let Some(op_s) = step.named.get("opacity") {
+                    if let Ok(op_f) = parse_f32(op_s, "opacity") {
+                        psd_opacity = (op_f.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    }
+                    layer_step.named.insert("opacity".to_string(), "1.0".to_string());
+                }
+                if let Some(bl_s) = step.named.get("blend") {
+                    if let Ok(bm) = BlendMode::parse(bl_s) {
+                        psd_blend = bm.to_psd_key();
+                    }
+                    layer_step.named.insert("blend".to_string(), "normal".to_string());
+                }
+            } else if matches!(step.name.as_str(), "rect" | "shape" | "text") {
+                if let (Some(sc_s), Some(sw_s)) =
+                    (step.named.get("stroke_color"), step.named.get("stroke_w"))
+                {
+                    if let (Ok(sc), Ok(sw)) = (parse_hex_color(sc_s), parse_f32(sw_s, "stroke_w"))
+                    {
+                        if sw > 0.0 {
+                            psd_stroke = Some((sc.0, sw));
+                            layer_step.named.remove("stroke_color");
+                            layer_step.named.remove("stroke_w");
+                        }
+                    }
+                }
+                if psd_stroke.is_none() {
+                    if let Some(col_s) = step.named.get("color") {
+                        if let Ok(c) = parse_hex_color(col_s) {
+                            if c[3] < 255 {
+                                psd_opacity = c[3];
+                                layer_step.named.insert(
+                                    "color".to_string(),
+                                    format!("#{:02X}{:02X}{:02X}FF", c[0], c[1], c[2]),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut layer_buf = Some(RgbaImage::new(cw, ch));
+            let mut no_hint = None;
+            apply_single_step(ws, &mut layer_buf, doc, &layer_step, &layer.raw, false, &mut no_hint)?;
+            if let Some(ref lb) = layer_buf {
+                let (left, top, bw, bh, rgba) = crop_tight_rgba(lb);
+                psd_layers.push(PsdLayer {
+                    name: layer.id.clone(),
+                    left,
+                    top,
+                    width: bw,
+                    height: bh,
+                    rgba,
+                    opacity: psd_opacity,
+                    blend_key: psd_blend,
+                    visible: layer.visible,
+                    stroke: psd_stroke,
+                });
+            }
+
+            if layer.visible {
+                let mut no_hint = None;
+                apply_single_step(ws, &mut composite, doc, &step, &layer.raw, false, &mut no_hint)?;
+            }
+        } else if layer.visible {
+            let mut no_hint = None;
+            apply_single_step(ws, &mut composite, doc, &step, &layer.raw, false, &mut no_hint)?;
+            if let Some(ref comp) = composite {
+                if psd_layers.len() <= 1 {
+                    let (w, h) = comp.dimensions();
+                    let l = PsdLayer {
+                        name: psd_layers
+                            .first()
+                            .map(|p| p.name.clone())
+                            .unwrap_or_else(|| "Background".to_string()),
+                        left: 0,
+                        top: 0,
+                        width: w,
+                        height: h,
+                        rgba: comp.as_raw().clone(),
+                        opacity: 255,
+                        blend_key: *b"norm",
+                        visible: true,
+                        stroke: None,
+                    };
+                    if psd_layers.is_empty() {
+                        psd_layers.push(l);
+                    } else {
+                        psd_layers[0] = l;
+                    }
+                }
+            }
+        }
+    }
+
+    let comp = composite.ok_or_else(|| "Document has no renderable layers".to_string())?;
+    if psd_layers.is_empty() {
+        let (w, h) = comp.dimensions();
+        psd_layers.push(PsdLayer {
+            name: "Background".to_string(),
+            left: 0,
+            top: 0,
+            width: w,
+            height: h,
+            rgba: comp.as_raw().clone(),
+            opacity: 255,
+            blend_key: *b"norm",
+            visible: true,
+            stroke: None,
+        });
+    }
+    Ok((psd_layers, comp))
 }
 
 fn replay_doc(ws: &mut Workspace, doc: &mut DckDocument) -> Result<RgbaImage, String> {

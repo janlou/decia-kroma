@@ -8,6 +8,7 @@ pub mod inpaint_model;
 pub mod inpaint_v2;
 pub mod ops;
 pub mod pipe;
+pub mod psd;
 pub mod segment;
 pub mod state;
 pub mod subject;

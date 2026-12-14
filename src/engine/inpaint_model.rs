@@ -41,7 +41,7 @@ fn exe_dir() -> Option<PathBuf> {
 }
 
 fn model_path() -> Option<PathBuf> {
-    exe_dir().map(|d| d.join(MODEL_FILE))
+    exe_dir().map(|d| d.join("assets").join(MODEL_FILE))
 }
 
 fn model_file_ok(path: &PathBuf) -> bool {
@@ -64,6 +64,9 @@ pub fn ensure_model_ready() -> Result<(), String> {
     let mut raw = Vec::new();
     dec.read_to_end(&mut raw)
         .map_err(|e| format!("Failed to decompress inpaint model: {e}"))?;
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     match std::fs::write(&path, &raw) {
         Ok(()) => Ok(()),
         // Read-only install folder: keep going without the on-disk cache.

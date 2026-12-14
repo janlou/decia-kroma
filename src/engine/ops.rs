@@ -75,6 +75,48 @@ impl BlendMode {
         }
     }
 
+    pub fn to_psd_key(self) -> [u8; 4] {
+        match self {
+            Self::Normal => *b"norm",
+            Self::Multiply => *b"mul ",
+            Self::Screen => *b"scrn",
+            Self::Overlay => *b"over",
+            Self::SoftLight => *b"sLit",
+            Self::HardLight => *b"hLit",
+            Self::ColorBurn => *b"idiv",
+            Self::ColorDodge => *b"div ",
+            Self::Darken => *b"dark",
+            Self::Lighten => *b"lite",
+            Self::Difference => *b"diff",
+            Self::Exclusion => *b"smud",
+            Self::Hue => *b"hue ",
+            Self::Saturation => *b"sat ",
+            Self::Color => *b"colr",
+            Self::Luminosity => *b"lum ",
+        }
+    }
+
+    pub fn name_from_psd_key(key: &[u8; 4]) -> &'static str {
+        match key {
+            b"mul " => "multiply",
+            b"scrn" => "screen",
+            b"over" => "overlay",
+            b"sLit" => "soft_light",
+            b"hLit" => "hard_light",
+            b"idiv" => "color_burn",
+            b"div " => "color_dodge",
+            b"dark" => "darken",
+            b"lite" => "lighten",
+            b"diff" => "difference",
+            b"smud" => "exclusion",
+            b"hue " => "hue",
+            b"sat " => "saturation",
+            b"colr" => "color",
+            b"lum " => "luminosity",
+            _ => "normal",
+        }
+    }
+
     #[inline]
     fn blend_channel(self, bg: f32, fg: f32) -> f32 {
         match self {

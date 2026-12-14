@@ -2,7 +2,7 @@ use crate::engine::{
     analyze::{analyze_rgba, SubjectInfo},
     doc::DckDocument,
     find_by_color::{find_by_color_hits, parse_color_spec, ColorMatchInfo},
-    pipe::execute_pipeline,
+    pipe::{execute_pipeline, render_psd_layers},
     segment::segment_subject,
     state::Workspace,
     subject::{locate_in_region, region_from_pos, region_from_quiet_zone},
@@ -430,24 +430,34 @@ fn handle_tool_call(ws: &mut Workspace, name: &str, args: &Value) -> Value {
             }
             let mut out = json!({});
             if let Some(path) = path_opt {
-                let img = match ws.get_image(image_id) {
-                    Ok(i) => i,
-                    Err(e) => return tool_text(e, true),
-                };
                 let save_res = if path.to_lowercase().ends_with(".dck") {
-                    match ws.docs.get(image_id) {
-                        Some(doc) => doc.save_to_file(path),
+                    match ws.docs.get(image_id).cloned() {
+                        Some(mut doc) => match render_psd_layers(ws, &mut doc) {
+                            Ok((psd_layers, comp)) => {
+                                let (w, h) = comp.dimensions();
+                                doc.width = w;
+                                doc.height = h;
+                                doc.save_with_psd_layers(path, &psd_layers, &comp)
+                            }
+                            Err(e) => Err(e),
+                        },
                         None => Err(format!("No open-layer document for '{image_id}'")),
                     }
-                } else if path.to_lowercase().ends_with(".jpg")
-                    || path.to_lowercase().ends_with(".jpeg")
-                {
-                    DynamicImage::ImageRgba8(img.clone())
-                        .to_rgb8()
-                        .save(path)
-                        .map_err(|e| e.to_string())
                 } else {
-                    img.save(path).map_err(|e| e.to_string())
+                    let img = match ws.get_image(image_id) {
+                        Ok(i) => i,
+                        Err(e) => return tool_text(e, true),
+                    };
+                    if path.to_lowercase().ends_with(".jpg")
+                        || path.to_lowercase().ends_with(".jpeg")
+                    {
+                        DynamicImage::ImageRgba8(img.clone())
+                            .to_rgb8()
+                            .save(path)
+                            .map_err(|e| e.to_string())
+                    } else {
+                        img.save(path).map_err(|e| e.to_string())
+                    }
                 };
                 if let Err(e) = save_res {
                     return tool_text(format!("Failed to export '{path}': {e}"), true);

@@ -1,7 +1,10 @@
-use flate2::{read::GzDecoder, write::GzEncoder, Compression};
+use crate::engine::ops::BlendMode;
+use crate::engine::psd::{decode_psd, encode_psd, PsdLayer};
+use flate2::read::GzDecoder;
+use image::{ImageEncoder, RgbaImage};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::Read;
 
 fn default_true() -> bool {
     true
@@ -44,6 +47,43 @@ pub struct DckAnalysis {
     pub layers: Vec<DckSummaryLayer>,
 }
 
+#[derive(Serialize, Deserialize)]
+struct KromaPsdMeta {
+    sig: u64,
+    doc: DckDocument,
+}
+
+fn compute_psd_sig(w: u32, h: u32, layers: &[PsdLayer]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mix = |hash: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *hash ^= b as u64;
+            *hash = hash.wrapping_mul(0x100000001b3);
+        }
+    };
+    mix(&mut hash, &w.to_le_bytes());
+    mix(&mut hash, &h.to_le_bytes());
+    mix(&mut hash, &(layers.len() as u64).to_le_bytes());
+    for l in layers {
+        mix(&mut hash, &l.left.to_le_bytes());
+        mix(&mut hash, &l.top.to_le_bytes());
+        mix(&mut hash, &l.width.to_le_bytes());
+        mix(&mut hash, &l.height.to_le_bytes());
+        mix(&mut hash, &[l.opacity, l.visible as u8]);
+        mix(&mut hash, &l.blend_key);
+        mix(&mut hash, l.name.as_bytes());
+    }
+    hash
+}
+
+fn encode_rgba_png(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    let enc = image::codecs::png::PngEncoder::new(&mut buf);
+    enc.write_image(rgba, w, h, image::ExtendedColorType::Rgba8)
+        .map_err(|e| format!("Failed to encode layer PNG: {e}"))?;
+    Ok(buf)
+}
+
 impl DckDocument {
     pub fn new() -> Self {
         Self {
@@ -66,22 +106,87 @@ impl DckDocument {
         }
     }
 
-    pub fn save_to_file(&self, path: &str) -> Result<(), String> {
-        let json =
-            serde_json::to_vec(self).map_err(|e| format!("Failed to serialize .dck: {e}"))?;
-        let file =
-            std::fs::File::create(path).map_err(|e| format!("Failed to create '{path}': {e}"))?;
-        let mut enc = GzEncoder::new(file, Compression::fast());
-        enc.write_all(b"DCK1")
-            .and_then(|_| enc.write_all(&json))
-            .and_then(|_| enc.finish())
-            .map_err(|e| format!("Failed to write '{path}': {e}"))?;
+    pub fn save_with_psd_layers(
+        &self,
+        path: &str,
+        psd_layers: &[PsdLayer],
+        composite: &RgbaImage,
+    ) -> Result<(), String> {
+        let (w, h) = composite.dimensions();
+        let sig = compute_psd_sig(w, h, psd_layers);
+        let meta = KromaPsdMeta {
+            sig,
+            doc: self.clone(),
+        };
+        let meta_json =
+            serde_json::to_vec(&meta).map_err(|e| format!("Failed to serialize .dck: {e}"))?;
+        let psd_bytes = encode_psd(w, h, psd_layers, composite.as_raw(), Some(&meta_json))?;
+        std::fs::write(path, psd_bytes).map_err(|e| format!("Failed to write '{path}': {e}"))?;
         Ok(())
     }
 
     pub fn load_from_file(path: &str) -> Result<Self, String> {
         let raw_bytes =
             std::fs::read(path).map_err(|e| format!("Failed to read '{path}': {e}"))?;
+        if raw_bytes.starts_with(b"8BPS") {
+            let parsed = decode_psd(&raw_bytes)?;
+            if let Some(meta_bytes) = parsed.kroma_meta {
+                if let Ok(meta) = serde_json::from_slice::<KromaPsdMeta>(&meta_bytes) {
+                    if meta.sig == compute_psd_sig(parsed.width, parsed.height, &parsed.layers) {
+                        return Ok(meta.doc);
+                    }
+                }
+            }
+            let mut doc = DckDocument {
+                version: 1,
+                width: parsed.width,
+                height: parsed.height,
+                layers: Vec::new(),
+                assets: HashMap::new(),
+            };
+            doc.layers.push(DckLayer {
+                id: "canvas".to_string(),
+                op: "canvas".to_string(),
+                raw: format!("canvas(w={},h={},color=#00000000)", parsed.width, parsed.height),
+                visible: true,
+            });
+            if parsed.layers.is_empty() {
+                let png = encode_rgba_png(&parsed.composite_rgba, parsed.width, parsed.height)?;
+                doc.assets.insert("psd://composite".to_string(), png);
+                doc.layers.push(DckLayer {
+                    id: "L1".to_string(),
+                    op: "overlay".to_string(),
+                    raw: "overlay(src=\"psd://composite\",x=0,y=0)".to_string(),
+                    visible: true,
+                });
+            } else {
+                for (idx, layer) in parsed.layers.iter().enumerate() {
+                    if layer.width == 0 || layer.height == 0 {
+                        continue;
+                    }
+                    let asset_key = format!("psd://layer_{idx}");
+                    let png = encode_rgba_png(&layer.rgba, layer.width, layer.height)?;
+                    doc.assets.insert(asset_key.clone(), png);
+                    let mut id = layer.name.trim().to_string();
+                    if id.is_empty() || doc.layers.iter().any(|l| l.id == id) {
+                        id = format!("L{}", idx + 1);
+                    }
+                    let op_f = (layer.opacity as f32) / 255.0;
+                    let blend = BlendMode::name_from_psd_key(&layer.blend_key);
+                    doc.layers.push(DckLayer {
+                        id,
+                        op: "overlay".to_string(),
+                        raw: format!(
+                            "overlay(src=\"{asset_key}\",x={},y={},opacity={op_f:.4},blend=\"{blend}\")",
+                            layer.left, layer.top
+                        ),
+                        visible: layer.visible,
+                    });
+                }
+            }
+            return Ok(doc);
+        }
+
         let mut dec = GzDecoder::new(&raw_bytes[..]);
         let mut data = Vec::new();
         dec.read_to_end(&mut data)

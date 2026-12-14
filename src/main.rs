@@ -9,6 +9,7 @@ use engine::{
 };
 use std::env;
 
+#[allow(dead_code)]
 const SKILL_MD: &str = r#"---
 name: decia-kroma
 description: Headless non-vision image analysis & open-layer (.dck) pipe editing MCP (in-memory IDs img_N, mask_N).
@@ -41,17 +42,7 @@ EX:
 3. load("p.jpg")|auto_color("wb")|adjust(vibrance=.3,shadows=.2)|blur_bg(12)|export("portrait.png")
 "#;
 
-fn ensure_skill_md() {
-    if let Some(dir) = env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
-        let path = dir.join("SKILL.md");
-        if std::fs::read_to_string(&path).ok().as_deref() != Some(SKILL_MD) {
-            let _ = std::fs::write(path, SKILL_MD);
-        }
-    }
-}
-
 fn main() {
-    ensure_skill_md();
     // Cap CPU thread pool to avoid 100% core saturation / thermal throttling unless overridden.
     if env::var_os("RAYON_NUM_THREADS").is_none() {
         let cores = std::thread::available_parallelism()
