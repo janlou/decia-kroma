@@ -24,11 +24,12 @@
 
 | Before | After | Prompt |
 | :---: | :---: | :--- |
-| <img src="assets/showcase/grandma.jpg" width="220"/> | <img src="assets/showcase/grandma_edited.jpg" width="220"/> | Make the background behind the subject black and white. |
-| <img src="assets/showcase/horse.jpg" width="220"/> | <img src="assets/showcase/horse_edited.jpg" width="220"/> | Apply warm cinematic color grading. |
-| <img src="assets/showcase/horse_type2.jpg" width="220"/> | <img src="assets/showcase/horse_type2_edited.jpg" width="220"/> | Scale the horse down to 50% anchored at the bottom and fill the background. |
-| <img src="assets/showcase/cat.jpeg" width="220"/> | <img src="assets/showcase/cat_edited.jpg" width="220"/> | Remove the watermark text at the bottom. |
-| <img src="assets/showcase/red_mug.jpg" width="220"/> | <img src="assets/showcase/red_mug_edited.jpg" width="220"/> | Remove the red mug from the table. |
+| <img src="assets/showcase/grandma.jpg" width="220"/> | <img src="assets/showcase/grandma_edited.jpg" width="220"/> | Make the background behind the subject black and white |
+| <img src="assets/showcase/horse.jpg" width="220"/> | <img src="assets/showcase/horse_edited.jpg" width="220"/> | Apply warm cinematic color grading |
+| <img src="assets/showcase/horse_type2.jpg" width="220"/> | <img src="assets/showcase/horse_type2_edited.jpg" width="220"/> | Scale the horse down to 50% anchored at the bottom and fill the background |
+| <img src="assets/showcase/cat.jpeg" width="220"/> | <img src="assets/showcase/cat_edited.jpg" width="220"/> | Remove the watermark text at the bottom |
+| <img src="assets/showcase/red_mug.jpg" width="220"/> | <img src="assets/showcase/red_mug_edited.jpg" width="220"/> | Remove the red mug from the table |
+| No input image | <img src="assets/showcase/promo_orbit.jpg" width="220"/> | With your own design and idea create promotional card using Kroma |
 
 ## Usage
 
