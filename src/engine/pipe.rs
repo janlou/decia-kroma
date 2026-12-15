@@ -9,11 +9,11 @@ use crate::engine::{
     inpaint::{build_hole_mask, harmonic_fill},
     inpaint_v2::content_aware_fill_precise,
     ops::{
-        adjust_image, apply_mask_alpha, blur_background_with_mask, clip_rgba,
-        crop_subject_with_mask, draw_rect, draw_text_opts, make_gradient_canvas_ext,
-        measure_text_opts, overlay_rgba_masked, parse_hex_color, replace_background_by_border,
-        resolve_anchor, scale_subject_in_place, sharpen, smart_crop, take_font_warnings, vignette,
-        BlendMode, TextAlign, TextDir, TextOptions,
+        adjust_image, apply_mask_alpha, blend_masked_rgba, blur_background_with_mask, clip_rgba,
+        crop_subject_with_mask, draw_rect, draw_text_opts, fade_rgba, make_gradient_canvas_ext,
+        measure_text_opts, open_rgba_oriented, overlay_rgba_masked, parse_hex_color, render_qr_rgba,
+        replace_background_by_border, resolve_anchor, scale_subject_in_place, sharpen, smart_crop,
+        take_font_warnings, vignette, BlendMode, TextAlign, TextDir, TextOptions,
     },
     psd::PsdLayer,
     segment::segment_subject,
@@ -693,9 +693,7 @@ fn load_asset_or_file(path: &str, doc: &mut DckDocument) -> Result<RgbaImage, St
             .map(|d| d.to_rgba8())
             .map_err(|e| format!("Failed to decode embedded asset '{path}': {e}"));
     }
-    let img = image::open(path)
-        .map_err(|e| format!("Failed to open '{path}': {e}"))?
-        .to_rgba8();
+    let img = open_rgba_oriented(path)?;
     if let Ok(png) = encode_rgba_png(&img) {
         doc.assets.insert(path.to_string(), png);
     }
@@ -760,8 +758,8 @@ pub fn render_psd_layers(
 
     for layer in &layers {
         let mut step = parse_step(&layer.raw)?;
-        let is_base = matches!(step.name.as_str(), "canvas" | "load");
-        let is_additive = matches!(step.name.as_str(), "rect" | "shape" | "text" | "overlay");
+        let is_base = matches!(step.name.as_str(), "canvas" | "load" | "collage" | "split_compare");
+        let is_additive = matches!(step.name.as_str(), "rect" | "shape" | "text" | "overlay" | "qr");
 
         if is_base {
             if layer.visible {
@@ -1049,9 +1047,19 @@ fn allowed_params_for_op(op: &str) -> Option<&'static [&'static str]> {
         ]),
         "overlay" => Some(&[
             "src", "pos", "x", "y", "w", "h", "opacity", "blend", "margin", "mask", "radius",
-            "clip", "stroke_color", "stroke_w",
+            "clip", "stroke_color", "stroke_w", "fade", "fade_start", "fade_end",
         ]),
         "clip" => Some(&["shape", "type", "radius"]),
+        "fade" => Some(&["dir", "start", "end"]),
+        "qr" => Some(&[
+            "data", "text", "pos", "x", "y", "size", "w", "color", "bg", "bg_color", "margin",
+            "quiet", "radius",
+        ]),
+        "collage" => Some(&["srcs", "w", "h", "cols", "gap", "pad", "radius", "bg", "color"]),
+        "split_compare" => Some(&[
+            "before", "after", "pos", "dir", "w", "h", "line_w", "line_color", "label_a",
+            "label_b",
+        ]),
         "canvas" => Some(&["w", "h", "color", "color_bottom", "angle", "radial"]),
         "resize" | "smart_crop" => Some(&["w", "h"]),
         "crop" => Some(&["x", "y", "w", "h"]),
@@ -1063,12 +1071,12 @@ fn allowed_params_for_op(op: &str) -> Option<&'static [&'static str]> {
         "adjust" => Some(&[
             "brightness", "b", "contrast", "c", "saturation", "sat", "exposure", "exp", "warmth",
             "vibrance", "hue", "lightness", "shadows", "highlights", "gamma", "black", "white",
-            "tint",
+            "tint", "mask", "invert_mask",
         ]),
         "auto_color" => Some(&["mode"]),
-        "replace_color" => Some(&["from", "to", "tol"]),
+        "replace_color" => Some(&["from", "to", "tol", "mask", "invert_mask"]),
         "lut" => Some(&["path", "strength"]),
-        "fx" => Some(&["type", "kind", "amount", "angle", "color_a", "color_b"]),
+        "fx" => Some(&["type", "kind", "amount", "angle", "color_a", "color_b", "mask", "invert_mask"]),
         "transform" => Some(&["skew_x", "skew_y", "perspective"]),
         "pad" => Some(&["top", "right", "bottom", "left", "color"]),
         "trim" => Some(&["tol"]),
@@ -1080,13 +1088,13 @@ fn allowed_params_for_op(op: &str) -> Option<&'static [&'static str]> {
             "stroke_w", "stroke_color",
         ]),
         "watermark" => Some(&["text", "size", "color", "angle", "spacing", "font"]),
-        "blur" => Some(&["sigma"]),
-        "sharpen" => Some(&["amount"]),
+        "blur" => Some(&["sigma", "mask", "invert_mask"]),
+        "sharpen" => Some(&["amount", "mask", "invert_mask"]),
         "vignette" => Some(&["strength"]),
         "rotate" => Some(&["deg"]),
         "flip" => Some(&["dir"]),
         "load" => Some(&["path"]),
-        "grayscale" => Some(&[]),
+        "grayscale" => Some(&["mask", "invert_mask"]),
         _ => None,
     }
 }
@@ -1271,7 +1279,10 @@ fn resolve_subject_mask(
     ws_subject_hint: Option<&str>,
 ) -> Result<image::GrayImage, String> {
     if let Some(mid) = mask_arg {
-        return Ok(ws.get_mask(mid)?.clone());
+        let lower = mid.trim().to_ascii_lowercase();
+        if lower != "subject" && lower != "auto" {
+            return Ok(ws.get_mask(mid)?.clone());
+        }
     }
     if let Some(uid) = ws_subject_hint {
         if let Some(mask) = ws
@@ -1290,6 +1301,26 @@ fn resolve_subject_mask(
         ws.subject_masks.insert(uid.to_string(), mid);
     }
     Ok(m)
+}
+
+fn maybe_blend_with_mask(
+    ws: &mut Workspace,
+    step: &ParsedStep,
+    orig: &RgbaImage,
+    edited: &mut RgbaImage,
+    ws_subject_hint: Option<&str>,
+) -> Result<(), String> {
+    let Some(mask_arg) = step.named.get("mask") else {
+        return Ok(());
+    };
+    let mask = resolve_subject_mask(ws, orig, Some(mask_arg), ws_subject_hint)?;
+    let invert = step
+        .named
+        .get("invert_mask")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
+        .unwrap_or(false);
+    blend_masked_rgba(orig, edited, &mask, invert);
+    Ok(())
 }
 
 fn apply_single_step(
@@ -1496,7 +1527,11 @@ fn apply_single_step(
                     .map(|v| parse_f32(v, "tint"))
                     .transpose()?
                     .unwrap_or(0.0);
+                let orig_for_mask = step.named.contains_key("mask").then(|| img.clone());
                 adjust_advanced(img, &p);
+                if let Some(orig) = orig_for_mask.as_ref() {
+                    maybe_blend_with_mask(ws, step, orig, img, ws_subject_hint.as_deref())?;
+                }
             }
             "auto_color" => {
                 let img = current.as_mut().ok_or("No active image for auto_color()")?;
@@ -1515,7 +1550,11 @@ fn apply_single_step(
                     .map(|v| parse_f32(v, "tol"))
                     .transpose()?
                     .unwrap_or(30.0);
+                let orig_for_mask = step.named.contains_key("mask").then(|| img.clone());
                 replace_color(img, from, to, tol);
+                if let Some(orig) = orig_for_mask.as_ref() {
+                    maybe_blend_with_mask(ws, step, orig, img, ws_subject_hint.as_deref())?;
+                }
             }
             "lut" => {
                 let img = current.as_mut().ok_or("No active image for lut()")?;
@@ -1551,7 +1590,9 @@ fn apply_single_step(
                     .get("color_b")
                     .map(|s| parse_hex_color(s))
                     .transpose()?;
-                *current = Some(apply_fx(img, kind, amount, angle, color_a, color_b)?);
+                let mut out = apply_fx(img, kind, amount, angle, color_a, color_b)?;
+                maybe_blend_with_mask(ws, step, img, &mut out, ws_subject_hint.as_deref())?;
+                *current = Some(out);
             }
             "blur" => {
                 let img = current.as_ref().ok_or("No active image for blur()")?;
@@ -1559,7 +1600,9 @@ fn apply_single_step(
                     .map(|v| parse_f32(v, "sigma"))
                     .transpose()?
                     .unwrap_or(3.0);
-                *current = Some(imageops::blur(img, sigma.max(0.1)));
+                let mut out = imageops::blur(img, sigma.max(0.1));
+                maybe_blend_with_mask(ws, step, img, &mut out, ws_subject_hint.as_deref())?;
+                *current = Some(out);
             }
             "sharpen" => {
                 let img = current.as_ref().ok_or("No active image for sharpen()")?;
@@ -1567,7 +1610,9 @@ fn apply_single_step(
                     .map(|v| parse_f32(v, "amount"))
                     .transpose()?
                     .unwrap_or(1.0);
-                *current = Some(sharpen(img, amount));
+                let mut out = sharpen(img, amount);
+                maybe_blend_with_mask(ws, step, img, &mut out, ws_subject_hint.as_deref())?;
+                *current = Some(out);
             }
             "vignette" => {
                 let img = current.as_mut().ok_or("No active image for vignette()")?;
@@ -1579,7 +1624,11 @@ fn apply_single_step(
             }
             "grayscale" => {
                 let img = current.as_mut().ok_or("No active image for grayscale()")?;
+                let orig_for_mask = step.named.contains_key("mask").then(|| img.clone());
                 adjust_image(img, 0.0, 1.0, 0.0, 0.0, 0.0);
+                if let Some(orig) = orig_for_mask.as_ref() {
+                    maybe_blend_with_mask(ws, step, orig, img, ws_subject_hint.as_deref())?;
+                }
             }
             "remove_bg" => {
                 let mask = {
@@ -1652,6 +1701,269 @@ fn apply_single_step(
                     .transpose()?
                     .unwrap_or(16);
                 replace_background_by_border(img, color, color_bottom, tol);
+            }
+            "fade" => {
+                let img = current.as_mut().ok_or("No active image for fade()")?;
+                let dir = get_arg(&step, "dir", 0).unwrap_or("bottom");
+                let start = get_arg(&step, "start", 1)
+                    .map(|v| parse_f32(v, "start"))
+                    .transpose()?
+                    .unwrap_or(0.5);
+                let end = get_arg(&step, "end", 2)
+                    .map(|v| parse_f32(v, "end"))
+                    .transpose()?
+                    .unwrap_or(1.0);
+                fade_rgba(img, dir, start, end)?;
+            }
+            "qr" => {
+                let img = current.as_mut().ok_or("No active image for qr()")?;
+                let data = get_arg(&step, "data", 0)
+                    .or_else(|| step.named.get("text").map(|s| s.as_str()))
+                    .ok_or("qr() requires data string")?;
+                let size = step
+                    .named
+                    .get("size")
+                    .or_else(|| step.named.get("w"))
+                    .map(|v| parse_u32(v, "size"))
+                    .transpose()?
+                    .unwrap_or(180);
+                let fg = parse_hex_color(
+                    step.named.get("color").map(|s| s.as_str()).unwrap_or("#000000"),
+                )?;
+                let bg = parse_hex_color(
+                    step.named
+                        .get("bg")
+                        .or_else(|| step.named.get("bg_color"))
+                        .map(|s| s.as_str())
+                        .unwrap_or("#FFFFFF"),
+                )?;
+                let margin = step
+                    .named
+                    .get("margin")
+                    .map(|v| parse_i32(v, "margin"))
+                    .transpose()?
+                    .unwrap_or(24);
+                let quiet = step
+                    .named
+                    .get("quiet")
+                    .map(|v| parse_u32(v, "quiet"))
+                    .transpose()?
+                    .unwrap_or(2);
+                let radius = step
+                    .named
+                    .get("radius")
+                    .map(|v| parse_u32(v, "radius"))
+                    .transpose()?
+                    .unwrap_or(0);
+                let qr_img = render_qr_rgba(data, size, fg, bg, quiet, radius)?;
+                let (cw, ch) = img.dimensions();
+                let (x, y) = if let Some(pos) = step.named.get("pos") {
+                    resolve_anchor(pos, cw, ch, qr_img.width(), qr_img.height(), margin)
+                } else if step.named.contains_key("x") || step.named.contains_key("y") {
+                    let x = step
+                        .named
+                        .get("x")
+                        .map(|v| parse_i32(v, "x"))
+                        .transpose()?
+                        .unwrap_or(0);
+                    let y = step
+                        .named
+                        .get("y")
+                        .map(|v| parse_i32(v, "y"))
+                        .transpose()?
+                        .unwrap_or(0);
+                    (x, y)
+                } else {
+                    (
+                        (cw as i32 - qr_img.width() as i32) / 2,
+                        (ch as i32 - qr_img.height() as i32) / 2,
+                    )
+                };
+                overlay_rgba_masked(img, &qr_img, x, y, 1.0, BlendMode::Normal, None);
+            }
+            "collage" => {
+                let srcs_str = get_arg(&step, "srcs", 0).ok_or("collage() requires srcs=\"a.jpg,b.jpg,...\"")?;
+                let srcs: Vec<&str> = srcs_str
+                    .split(',')
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if srcs.is_empty() {
+                    return Err("collage() requires at least one source image".into());
+                }
+                let cols = step
+                    .named
+                    .get("cols")
+                    .map(|v| parse_u32(v, "cols"))
+                    .transpose()?
+                    .unwrap_or_else(|| if srcs.len() <= 2 { srcs.len() as u32 } else { 2 })
+                    .max(1);
+                let rows = ((srcs.len() as u32) + cols - 1) / cols;
+                let gap = step
+                    .named
+                    .get("gap")
+                    .map(|v| parse_u32(v, "gap"))
+                    .transpose()?
+                    .unwrap_or(16);
+                let pad = step
+                    .named
+                    .get("pad")
+                    .map(|v| parse_u32(v, "pad"))
+                    .transpose()?
+                    .unwrap_or(gap);
+                let radius = step
+                    .named
+                    .get("radius")
+                    .map(|v| parse_u32(v, "radius"))
+                    .transpose()?
+                    .unwrap_or(12);
+                let bg = parse_hex_color(
+                    step.named
+                        .get("bg")
+                        .or_else(|| step.named.get("color"))
+                        .map(|s| s.as_str())
+                        .unwrap_or("#111827"),
+                )?;
+                let w = step
+                    .named
+                    .get("w")
+                    .map(|v| parse_u32(v, "w"))
+                    .transpose()?
+                    .unwrap_or(1200)
+                    .max(pad * 2 + cols * 16 + gap * (cols - 1));
+                let cell_w = ((w - pad * 2 - gap * (cols - 1)) / cols).max(8);
+                let h = step
+                    .named
+                    .get("h")
+                    .map(|v| parse_u32(v, "h"))
+                    .transpose()?
+                    .unwrap_or(pad * 2 + rows * cell_w + gap * (rows - 1))
+                    .max(pad * 2 + rows * 16 + gap * (rows - 1));
+                let cell_h = ((h - pad * 2 - gap * (rows - 1)) / rows).max(8);
+                let mut out = RgbaImage::from_pixel(w, h, bg);
+                for (idx, src) in srcs.iter().enumerate() {
+                    let src_img = load_asset_or_file(src, active_doc)?;
+                    let mut cell = smart_crop(&src_img, cell_w, cell_h, None);
+                    if radius > 0 {
+                        clip_rgba(&mut cell, "rounded", radius);
+                    }
+                    let c = (idx as u32) % cols;
+                    let r = (idx as u32) / cols;
+                    let cx = (pad + c * (cell_w + gap)) as i32;
+                    let cy = (pad + r * (cell_h + gap)) as i32;
+                    overlay_rgba_masked(&mut out, &cell, cx, cy, 1.0, BlendMode::Normal, None);
+                }
+                *current = Some(out);
+            }
+            "split_compare" => {
+                let before_path = get_arg(&step, "before", 0)
+                    .ok_or("split_compare() requires before image path")?;
+                let after_path = get_arg(&step, "after", 1)
+                    .ok_or("split_compare() requires after image path")?;
+                let before_img = load_asset_or_file(before_path, active_doc)?;
+                let after_img = load_asset_or_file(after_path, active_doc)?;
+                let w = step
+                    .named
+                    .get("w")
+                    .map(|v| parse_u32(v, "w"))
+                    .transpose()?
+                    .unwrap_or_else(|| before_img.width());
+                let h = step
+                    .named
+                    .get("h")
+                    .map(|v| parse_u32(v, "h"))
+                    .transpose()?
+                    .unwrap_or_else(|| before_img.height());
+                let b_fit = if before_img.dimensions() == (w, h) {
+                    before_img
+                } else {
+                    smart_crop(&before_img, w, h, None)
+                };
+                let a_fit = if after_img.dimensions() == (w, h) {
+                    after_img
+                } else {
+                    smart_crop(&after_img, w, h, None)
+                };
+                let pos = step
+                    .named
+                    .get("pos")
+                    .map(|v| parse_f32(v, "pos"))
+                    .transpose()?
+                    .unwrap_or(0.5)
+                    .clamp(0.05, 0.95);
+                let horiz = step
+                    .named
+                    .get("dir")
+                    .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "h" | "horizontal"))
+                    .unwrap_or(false);
+                let line_w = step
+                    .named
+                    .get("line_w")
+                    .map(|v| parse_u32(v, "line_w"))
+                    .transpose()?
+                    .unwrap_or(4);
+                let line_color = parse_hex_color(
+                    step.named
+                        .get("line_color")
+                        .map(|s| s.as_str())
+                        .unwrap_or("#FFFFFF"),
+                )?;
+                let mut out = b_fit;
+                if horiz {
+                    let sy = ((h as f32) * pos).round() as u32;
+                    for y in sy..h {
+                        for x in 0..w {
+                            out.put_pixel(x, y, *a_fit.get_pixel(x, y));
+                        }
+                    }
+                    if line_w > 0 {
+                        let y0 = sy.saturating_sub(line_w / 2);
+                        draw_rect(&mut out, 0, y0 as i32, w, line_w, line_color, 0);
+                    }
+                } else {
+                    let sx = ((w as f32) * pos).round() as u32;
+                    for y in 0..h {
+                        for x in sx..w {
+                            out.put_pixel(x, y, *a_fit.get_pixel(x, y));
+                        }
+                    }
+                    if line_w > 0 {
+                        let x0 = sx.saturating_sub(line_w / 2);
+                        draw_rect(&mut out, x0 as i32, 0, line_w, h, line_color, 0);
+                    }
+                }
+                for (label_key, is_first) in [("label_a", true), ("label_b", false)] {
+                    if let Some(lbl) = step.named.get(label_key) {
+                        if !lbl.is_empty() {
+                            let opts = TextOptions {
+                                size: (w.min(h) as f32 * 0.032).clamp(16.0, 32.0),
+                                color: Rgba([255, 255, 255, 255]),
+                                font_path: None,
+                                align: TextAlign::Left,
+                                dir: TextDir::Auto,
+                                max_w: None,
+                                tracking: 0.0,
+                                leading: 0.0,
+                                stroke_color: None,
+                                stroke_w: 0.0,
+                            };
+                            let (tw, th) = measure_text_opts(lbl, &opts)?;
+                            let pad_x = 14i32;
+                            let pad_y = 8i32;
+                            let bw = tw + (pad_x as u32) * 2;
+                            let bh = th + (pad_y as u32) * 2;
+                            let bx = if is_first { 16 } else { (w as i32 - bw as i32 - 16).max(0) };
+                            let by = if horiz && !is_first {
+                                (h as i32 - bh as i32 - 16).max(0)
+                            } else {
+                                16
+                            };
+                            draw_rect(&mut out, bx, by, bw, bh, Rgba([0, 0, 0, 175]), 8);
+                            draw_text_opts(&mut out, lbl, bx + pad_x, by + pad_y, &opts)?;
+                        }
+                    }
+                }
+                *current = Some(out);
             }
             "clip" => {
                 let img = current.as_mut().ok_or("No active image for clip()")?;
@@ -1780,6 +2092,21 @@ fn apply_single_step(
                     .transpose()?
                     .unwrap_or(BlendMode::Normal);
 
+                if let Some(fade_dir) = step.named.get("fade") {
+                    let f_start = step
+                        .named
+                        .get("fade_start")
+                        .map(|v| parse_f32(v, "fade_start"))
+                        .transpose()?
+                        .unwrap_or(0.5);
+                    let f_end = step
+                        .named
+                        .get("fade_end")
+                        .map(|v| parse_f32(v, "fade_end"))
+                        .transpose()?
+                        .unwrap_or(1.0);
+                    fade_rgba(&mut src_img, fade_dir, f_start, f_end)?;
+                }
                 let clip_mask = step
                     .named
                     .get("mask")

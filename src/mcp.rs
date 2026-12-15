@@ -147,9 +147,9 @@ fn handle_tool_call(ws: &mut Workspace, name: &str, args: &Value) -> Value {
                 .map(|v| v as f32);
 
             let image_id = if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
-                match image::open(path) {
-                    Ok(dyn_img) => ws.insert_image(None, dyn_img.to_rgba8()),
-                    Err(e) => return tool_text(format!("Failed to open '{path}': {e}"), true),
+                match crate::engine::ops::open_rgba_oriented(path) {
+                    Ok(rgba) => ws.insert_image(None, rgba),
+                    Err(e) => return tool_text(e, true),
                 }
             } else if let Some(id) = args.get("image_id").and_then(|v| v.as_str()) {
                 id.to_string()
@@ -342,9 +342,9 @@ fn handle_tool_call(ws: &mut Workspace, name: &str, args: &Value) -> Value {
         }
         "sample" => {
             let image_id = if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
-                match image::open(path) {
-                    Ok(dyn_img) => ws.insert_image(None, dyn_img.to_rgba8()),
-                    Err(e) => return tool_text(format!("Failed to open '{path}': {e}"), true),
+                match crate::engine::ops::open_rgba_oriented(path) {
+                    Ok(rgba) => ws.insert_image(None, rgba),
+                    Err(e) => return tool_text(e, true),
                 }
             } else if let Some(id) = args.get("image_id").and_then(|v| v.as_str()) {
                 id.to_string()

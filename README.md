@@ -1,6 +1,6 @@
 # Decia Kroma
 
-**Kroma** (`v0.1.0`) by Decia is a lightweight, single-binary headless image editing engine and MCP server built in pure Rust for AI agents.
+**Kroma** (`v0.1.1`) by Decia is a lightweight, single-binary headless image editing engine and MCP server built in pure Rust for AI agents.
 
 ## Key Features
 

@@ -553,6 +553,7 @@ pub fn draw_rect(
             if dx < 0 || dx >= dw as i32 {
                 continue;
             }
+            let mut cov = 1.0f32;
             if r > 0.0 {
                 let cx = if (px as f32) < r {
                     r - px as f32
@@ -568,17 +569,23 @@ pub fn draw_rect(
                 } else {
                     0.0
                 };
-                if cx > 0.0 && cy > 0.0 && (cx * cx + cy * cy).sqrt() > r {
-                    continue;
+                if cx > 0.0 && cy > 0.0 {
+                    let dist = (cx * cx + cy * cy).sqrt() - r;
+                    cov = (0.5 - dist).clamp(0.0, 1.0);
+                    if cov <= 0.0 {
+                        continue;
+                    }
                 }
             }
+            let eff_a = fa * cov;
             let bg = dst.get_pixel(dx as u32, dy as u32).0;
             let mut out = [0u8; 4];
             for c in 0..3 {
-                let val = bg[c] as f32 * (1.0 - fa) + color[c] as f32 * fa;
+                let val = bg[c] as f32 * (1.0 - eff_a) + color[c] as f32 * eff_a;
                 out[c] = val.clamp(0.0, 255.0).round() as u8;
             }
-            out[3] = bg[3].max(color[3]);
+            let out_a = (color[3] as f32 * cov).round().clamp(0.0, 255.0) as u8;
+            out[3] = bg[3].max(out_a);
             dst.put_pixel(dx as u32, dy as u32, Rgba(out));
         }
     }
@@ -1540,13 +1547,24 @@ pub fn scale_subject_in_place(
     let [bx, by, bw, bh] = mask_bbox(m, 32)
         .ok_or_else(|| "No subject detected to scale".to_string())?;
 
-    // 1. Extract subject cutout with soft alpha from mask
+    // 1. Extract subject cutout with soft alpha from mask, defringe, and premultiply
     let mut cutout = imageops::crop_imm(img, bx, by, bw, bh).to_image();
     for y in 0..bh {
         for x in 0..bw {
             let ma = m.get_pixel(bx + x, by + y).0[0];
             let p = cutout.get_pixel_mut(x, y);
             p.0[3] = ((p.0[3] as u16 * ma as u16) / 255) as u8;
+        }
+    }
+    crate::engine::geom::defringe_alpha(&mut cutout, 2, 220);
+    for p in cutout.pixels_mut() {
+        let a = p.0[3] as f32 / 255.0;
+        if a <= 0.0 {
+            p.0 = [0, 0, 0, 0];
+        } else {
+            p.0[0] = (p.0[0] as f32 * a).round().clamp(0.0, 255.0) as u8;
+            p.0[1] = (p.0[1] as f32 * a).round().clamp(0.0, 255.0) as u8;
+            p.0[2] = (p.0[2] as f32 * a).round().clamp(0.0, 255.0) as u8;
         }
     }
 
@@ -1614,11 +1632,27 @@ pub fn scale_subject_in_place(
         }
     }
 
-    // 3. Scale cutout and composite back
+    // 3. Scale premultiplied cutout without ringing, then un-premultiply and composite back
     let s = scale.clamp(0.05, 4.0);
     let nw = ((bw as f32 * s).round() as u32).max(1);
     let nh = ((bh as f32 * s).round() as u32).max(1);
-    let scaled_cutout = imageops::resize(&cutout, nw, nh, FilterType::Lanczos3);
+    let filter = if s < 1.0 {
+        FilterType::Triangle
+    } else {
+        FilterType::CatmullRom
+    };
+    let mut scaled_cutout = imageops::resize(&cutout, nw, nh, filter);
+    for p in scaled_cutout.pixels_mut() {
+        let a = p.0[3];
+        if a == 0 {
+            p.0 = [0, 0, 0, 0];
+        } else if a < 255 {
+            let inv = 255.0 / a as f32;
+            p.0[0] = (p.0[0] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+            p.0[1] = (p.0[1] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+            p.0[2] = (p.0[2] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+        }
+    }
 
     let (dx, dy) = match pos {
         Some("bottom") | Some("anchor_bottom") => {
@@ -1708,4 +1742,232 @@ pub fn replace_background_by_border(
             }
         }
     }
+}
+
+/// Reads an image from disk and applies EXIF orientation (tags 1..=8) if present.
+pub fn open_rgba_oriented(path: &str) -> Result<RgbaImage, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("Failed to read '{path}': {e}"))?;
+    let mut img = image::load_from_memory(&bytes)
+        .map_err(|e| format!("Failed to decode '{path}': {e}"))?
+        .to_rgba8();
+    let orient = detect_exif_orientation(&bytes).unwrap_or(1);
+    img = match orient {
+        2 => imageops::flip_horizontal(&img),
+        3 => imageops::rotate180(&img),
+        4 => imageops::flip_vertical(&img),
+        5 => imageops::flip_horizontal(&imageops::rotate90(&img)),
+        6 => imageops::rotate90(&img),
+        7 => imageops::flip_horizontal(&imageops::rotate270(&img)),
+        8 => imageops::rotate270(&img),
+        _ => img,
+    };
+    Ok(img)
+}
+
+fn detect_exif_orientation(bytes: &[u8]) -> Option<u16> {
+    if bytes.starts_with(&[0xFF, 0xD8]) {
+        // JPEG: scan APP1 markers
+        let mut i = 2usize;
+        while i + 4 <= bytes.len() {
+            if bytes[i] != 0xFF {
+                break;
+            }
+            let marker = bytes[i + 1];
+            if marker == 0xDA || marker == 0xD9 {
+                break; // SOS or EOI
+            }
+            if marker == 0x00 || (0xD0..=0xD8).contains(&marker) {
+                i += 2;
+                continue;
+            }
+            let seg_len = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
+            if seg_len < 2 || i + 2 + seg_len > bytes.len() {
+                break;
+            }
+            if marker == 0xE1 && seg_len >= 8 && &bytes[i + 4..i + 10] == b"Exif\0\0" {
+                if let Some(o) = parse_tiff_orientation(&bytes[i + 10..i + 2 + seg_len]) {
+                    return Some(o);
+                }
+            }
+            i += 2 + seg_len;
+        }
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        let mut i = 12usize;
+        while i + 8 <= bytes.len() {
+            let chunk_len = u32::from_le_bytes([bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]]) as usize;
+            let payload_start = i + 8;
+            let payload_end = (payload_start + chunk_len).min(bytes.len());
+            if &bytes[i..i + 4] == b"EXIF" && payload_end > payload_start {
+                let mut tiff = &bytes[payload_start..payload_end];
+                if tiff.starts_with(b"Exif\0\0") {
+                    tiff = &tiff[6..];
+                }
+                if let Some(o) = parse_tiff_orientation(tiff) {
+                    return Some(o);
+                }
+            }
+            i = payload_start + chunk_len + (chunk_len & 1);
+        }
+    }
+    None
+}
+
+fn parse_tiff_orientation(tiff: &[u8]) -> Option<u16> {
+    if tiff.len() < 8 {
+        return None;
+    }
+    let le = match &tiff[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let read_u16 = |off: usize| -> Option<u16> {
+        let b = tiff.get(off..off + 2)?;
+        Some(if le { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) })
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        let b = tiff.get(off..off + 4)?;
+        Some(if le {
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        } else {
+            u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+        })
+    };
+    if read_u16(2)? != 42 {
+        return None;
+    }
+    let ifd0 = read_u32(4)? as usize;
+    let count = read_u16(ifd0)? as usize;
+    for idx in 0..count {
+        let entry = ifd0 + 2 + idx * 12;
+        let tag = read_u16(entry)?;
+        if tag == 0x0112 {
+            let typ = read_u16(entry + 2)?;
+            let cnt = read_u32(entry + 4)?;
+            if typ == 3 && cnt == 1 {
+                return read_u16(entry + 8);
+            }
+        }
+    }
+    None
+}
+
+/// Fades an image's alpha smoothly to transparent along a direction (`bottom|top|left|right|radial`).
+pub fn fade_rgba(img: &mut RgbaImage, dir: &str, start: f32, end: f32) -> Result<(), String> {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return Ok(());
+    }
+    let s = start.clamp(0.0, 1.0);
+    let e = end.clamp(s + 0.001, 1.0);
+    let span = e - s;
+    let mode = dir.trim().to_ascii_lowercase();
+    match mode.as_str() {
+        "bottom" | "top" | "left" | "right" | "radial" => {}
+        _ => return Err(format!("Unsupported fade dir '{dir}' (use bottom|top|left|right|radial)")),
+    }
+    let wf = (w - 1).max(1) as f32;
+    let hf = (h - 1).max(1) as f32;
+    for y in 0..h {
+        let ny = y as f32 / hf;
+        for x in 0..w {
+            let nx = x as f32 / wf;
+            let t = match mode.as_str() {
+                "bottom" => ny,
+                "top" => 1.0 - ny,
+                "right" => nx,
+                "left" => 1.0 - nx,
+                _ => {
+                    let dx = (nx - 0.5) * 2.0;
+                    let dy = (ny - 0.5) * 2.0;
+                    (dx * dx + dy * dy).sqrt().min(1.0)
+                }
+            };
+            let keep = if t <= s {
+                1.0
+            } else if t >= e {
+                0.0
+            } else {
+                let u = (t - s) / span;
+                1.0 - (u * u * (3.0 - 2.0 * u))
+            };
+            let p = img.get_pixel_mut(x, y);
+            p.0[3] = ((p.0[3] as f32) * keep).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    Ok(())
+}
+
+/// Composites `edited` back onto `orig` using `mask` (optionally inverted).
+pub fn blend_masked_rgba(orig: &RgbaImage, edited: &mut RgbaImage, mask: &GrayImage, invert: bool) {
+    let (w, h) = edited.dimensions();
+    let resized_mask;
+    let m = if mask.dimensions() == (w, h) {
+        mask
+    } else {
+        resized_mask = imageops::resize(mask, w, h, FilterType::Triangle);
+        &resized_mask
+    };
+    for y in 0..h {
+        for x in 0..w {
+            let mut a = m.get_pixel(x, y).0[0] as f32 / 255.0;
+            if invert {
+                a = 1.0 - a;
+            }
+            if a <= 0.001 {
+                *edited.get_pixel_mut(x, y) = *orig.get_pixel(x, y);
+            } else if a < 0.999 {
+                let o = orig.get_pixel(x, y).0;
+                let e = edited.get_pixel(x, y).0;
+                let inv = 1.0 - a;
+                *edited.get_pixel_mut(x, y) = Rgba([
+                    (o[0] as f32 * inv + e[0] as f32 * a).round().clamp(0.0, 255.0) as u8,
+                    (o[1] as f32 * inv + e[1] as f32 * a).round().clamp(0.0, 255.0) as u8,
+                    (o[2] as f32 * inv + e[2] as f32 * a).round().clamp(0.0, 255.0) as u8,
+                    (o[3] as f32 * inv + e[3] as f32 * a).round().clamp(0.0, 255.0) as u8,
+                ]);
+            }
+        }
+    }
+}
+
+/// Renders a crisp QR code image of `size x size` pixels.
+pub fn render_qr_rgba(
+    data: &str,
+    size: u32,
+    fg: Rgba<u8>,
+    bg: Rgba<u8>,
+    quiet: u32,
+    radius: u32,
+) -> Result<RgbaImage, String> {
+    if data.is_empty() {
+        return Err("qr() requires non-empty data".into());
+    }
+    let code = qrcode::QrCode::new(data.as_bytes())
+        .map_err(|e| format!("Failed to encode QR code: {e}"))?;
+    let modules = code.width() as u32;
+    let total_mods = modules + quiet * 2;
+    let out_size = size.max(total_mods);
+    let mut img = RgbaImage::from_pixel(out_size, out_size, bg);
+    let mod_px = out_size as f32 / total_mods as f32;
+
+    for my in 0..modules {
+        let y0 = ((my + quiet) as f32 * mod_px).floor() as u32;
+        let y1 = (((my + quiet + 1) as f32 * mod_px).floor() as u32).min(out_size);
+        for mx in 0..modules {
+            if code[(mx as usize, my as usize)] == qrcode::Color::Dark {
+                let x0 = ((mx + quiet) as f32 * mod_px).floor() as u32;
+                let x1 = (((mx + quiet + 1) as f32 * mod_px).floor() as u32).min(out_size);
+                for py in y0..y1 {
+                    for px in x0..x1 {
+                        img.put_pixel(px, py, fg);
+                    }
+                }
+            }
+        }
+    }
+    if radius > 0 {
+        clip_rgba(&mut img, "rounded", radius);
+    }
+    Ok(img)
 }

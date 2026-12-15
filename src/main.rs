@@ -24,12 +24,12 @@ inspect() -> {images:[{id,w,h}],masks:[{id,w,h}]}
 export(image_id, path?, close?=false) -> {exported?,closed?} (image_id='all' + close=true clears workspace; omit path with close=true to discard)
 
 PIPE_OPS (sep `|`, any op accepts id=name):
-IO: load(path) | use(id) | save(id) | export(path?,quality?,max_kb?,close=false)
+IO: load(path) [auto-EXIF] | use(id) | save(id) | export(path?,quality?,max_kb?,close=false)
 LAYERS: update_layer(id,...) | delete_layer(id) | move_layer(id,index) | toggle_layer(id,visible?) | duplicate_layer(id,new_id?) | group(name,id|from,to) | align(h=left|center|right?,v=top|center|bottom?,gap="t,r,b,l"|N?,id=name|"a,b"|"all"?)  (id also accepts "a,b", group, or "all"; any layer accepts group=name)
-CANVAS_GEOM: canvas(w,h,color=#00000000,color_bottom?,angle=180,radial=false) | resize(w,h) | crop(x,y,w,h) | smart_crop(w,h) | crop_subject(pad=0,mask?) | scale_subject(scale=.75,pos?,mask?,fill=auto|patch|smooth|none|#hex) | rotate(deg) | flip(h|v) | clip(shape=circle|rounded,radius=24) | transform(skew_x?,skew_y?,perspective="x0,y0,x1,y1,x2,y2,x3,y3") | pad(top,right?,bottom?,left?,color=#00000000) | trim(tol=10) | inpaint(x,y,w,h|box="x,y,w,h"|mask,fill=patch|smooth,precision=low|medium|high)
-COLOR_FX: adjust(brightness=0,contrast=1,sat=1,exposure=0,warmth=0,vibrance=0,hue=0,lightness=0,shadows=0,highlights=0,gamma=1,black=0,white=255,tint=0) | auto_color(mode=levels|contrast|wb) | replace_color(from,to,tol=30) | lut(path,strength=1) | fx(type=sepia|invert|posterize|threshold|duotone|pixelate|grain|chromatic|high_pass|emboss|halftone|motion_blur|radial_blur,amount=1,angle=0,color_a?,color_b?) | blur(sigma=3) | sharpen(amount=1) | vignette(strength=.45) | grayscale()
+CANVAS_GEOM: canvas(w,h,color=#00000000,color_bottom?,angle=180,radial=false) | collage(srcs="a,b,...",w=1200,h?,cols=2,gap=16,pad=16,radius=12,bg=#111827) | split_compare(before,after,pos=.5,dir=v|h,w?,h?,line_w=4,line_color=#FFFFFF,label_a?,label_b?) | resize(w,h) | crop(x,y,w,h) | smart_crop(w,h) | crop_subject(pad=0,mask?) | scale_subject(scale=.75,pos?,mask?,fill=auto|patch|smooth|none|#hex) | rotate(deg) | flip(h|v) | clip(shape=circle|rounded,radius=24) | fade(dir=bottom|top|left|right|radial,start=.5,end=1) | transform(skew_x?,skew_y?,perspective="x0,y0,x1,y1,x2,y2,x3,y3") | pad(top,right?,bottom?,left?,color=#00000000) | trim(tol=10) | inpaint(x,y,w,h|box="x,y,w,h"|mask,fill=patch|smooth,precision=low|medium|high)
+COLOR_FX: (all color/fx ops accept mask=mask_id|subject,invert_mask=false) adjust(brightness=0,contrast=1,sat=1,exposure=0,warmth=0,vibrance=0,hue=0,lightness=0,shadows=0,highlights=0,gamma=1,black=0,white=255,tint=0) | auto_color(mode=levels|contrast|wb) | replace_color(from,to,tol=30) | lut(path,strength=1) | fx(type=sepia|invert|posterize|threshold|duotone|pixelate|grain|chromatic|high_pass|emboss|halftone|motion_blur|radial_blur,amount=1,angle=0,color_a?,color_b?) | blur(sigma=3) | sharpen(amount=1) | vignette(strength=.45) | grayscale()
 BG_MASK: remove_bg(threshold?,mask?) | replace_bg(color,color_bottom?,tol=16) | blur_bg(sigma=10,mask?) | defringe(radius=1,thresh=200) | mask_op(mask,op=feather|dilate|erode|invert,radius=4) | layer_fx(shadow_dx=6,shadow_dy=6,shadow_blur=8,shadow_color?,glow_blur=10,glow_color?,stroke_w=0,stroke_color?)
-DRAW: overlay(src,pos|x,y,w?,h?,opacity=1,blend=normal,margin=24,mask?,clip=circle|rounded?,radius=0,stroke_color?,stroke_w=0) | shape(type=rect|circle|ellipse|poly|star|triangle|diamond|pentagon|hexagon|octagon|ring|pill|heart|cross|line|arrow,x=0,y=0,w,h?,color=#FFFFFF,stroke_color?,stroke_w=0,points=5,angle=0,radius=0) | rect(x=0,y=0,w,h,color=#000000AA,radius=0) | text(content,pos|x,y,size=36,color=#FFFFFF,margin=24,font?,align=left|center|right,dir=auto|rtl|ltr,max_w?,tracking=0,leading=0,stroke_color?,stroke_w=0,bg_color?,bg_pad?,bg_radius=10) | watermark(text,size=28,color=#FFFFFF33,angle=-30,spacing=140,font?)
+DRAW: overlay(src,pos|x,y,w?,h?,opacity=1,blend=normal,margin=24,mask?,clip=circle|rounded?,radius=0,stroke_color?,stroke_w=0,fade=bottom|top|left|right|radial?,fade_start=.5,fade_end=1) | qr(data,pos|x,y,size=180,color=#000000,bg=#FFFFFF,margin=24,quiet=2,radius=0) | shape(type=rect|circle|ellipse|poly|star|triangle|diamond|pentagon|hexagon|octagon|ring|pill|heart|cross|line|arrow,x=0,y=0,w,h?,color=#FFFFFF,stroke_color?,stroke_w=0,points=5,angle=0,radius=0) | rect(x=0,y=0,w,h,color=#000000AA,radius=0) | text(content,pos|x,y,size=36,color=#FFFFFF,margin=24,font?,align=left|center|right,dir=auto|rtl|ltr,max_w?,tracking=0,leading=0,stroke_color?,stroke_w=0,bg_color?,bg_pad?,bg_radius=10) | watermark(text,size=28,color=#FFFFFF33,angle=-30,spacing=140,font?)
 
 TEXT_SPANS: [size=.. color=.. font=.. stroke_color=.. stroke_w=..]..[/] (unclosed/unknown [...] stay literal)
 FONT: pass bare name (e.g. font='Segoe UI Bold'); auto-resolved from OS fonts (never search font dirs)
@@ -42,6 +42,29 @@ EX:
 3. load("p.jpg")|auto_color("wb")|adjust(vibrance=.3,shadows=.2)|blur_bg(12)|export("portrait.png")
 "#;
 
+fn print_interactive_banner() {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() {
+        return;
+    }
+    let version = env!("CARGO_PKG_VERSION");
+    eprintln!();
+    eprintln!("  Decia Kroma v{version} — Headless Image Engine");
+    eprintln!("  --------------------------------------------------------");
+    eprintln!("  Transport : MCP (stdio JSON-RPC) — Ready");
+    eprintln!("  Runtime   : Pure-Rust • CPU-parallel • Zero external deps");
+    eprintln!("  Tools     : inspect | analyze | edit | export | close");
+    eprintln!("  Formats   : PNG, JPEG, WebP, PSD, DCK (open-layer)");
+    eprintln!();
+    eprintln!("  Note:");
+    eprintln!("  Kroma is a headless engine without a graphical UI,");
+    eprintln!("  designed for AI agents and programmatic pipelines.");
+    eprintln!("  If you launched this manually looking for a visual app,");
+    eprintln!("  you can safely close this window and connect Kroma");
+    eprintln!("  through an AI agent or MCP-compatible client instead.");
+    eprintln!();
+}
+
 fn main() {
     // Cap CPU thread pool to avoid 100% core saturation / thermal throttling unless overridden.
     if env::var_os("RAYON_NUM_THREADS").is_none() {
@@ -53,6 +76,11 @@ fn main() {
     }
 
     let args: Vec<String> = env::args().collect();
+    let is_mcp_mode = args.len() <= 1 || args[1] == "mcp";
+
+    if is_mcp_mode {
+        print_interactive_banner();
+    }
 
     // First start: build the int8 model next to the exe from the embedded 5-bit one.
     if let Err(e) = engine::segment::ensure_model_ready() {
@@ -62,7 +90,7 @@ fn main() {
     if let Err(e) = engine::inpaint_model::ensure_model_ready() {
         eprintln!("Inpaint model init error: {e}");
     }
-    if args.len() <= 1 || args[1] == "mcp" {
+    if is_mcp_mode {
         std::thread::spawn(|| {
             engine::segment::prewarm();
             engine::inpaint_model::prewarm();
@@ -79,10 +107,10 @@ fn main() {
             }
             let path = &args[2];
             let with_subject = args.iter().any(|a| a == "--subject");
-            let img = match image::open(path) {
-                Ok(i) => i.to_rgba8(),
+            let img = match engine::ops::open_rgba_oriented(path) {
+                Ok(i) => i,
                 Err(e) => {
-                    eprintln!("Error opening '{path}': {e}");
+                    eprintln!("{e}");
                     std::process::exit(1);
                 }
             };
