@@ -465,6 +465,68 @@ pub fn resolve_anchor(
     }
 }
 
+/// Clip an RGBA image's alpha channel to a smooth anti-aliased rounded rectangle or circle/ellipse.
+pub fn clip_rgba(img: &mut RgbaImage, shape: &str, radius: u32) {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return;
+    }
+    let wf = w as f32;
+    let hf = h as f32;
+    let is_circle = matches!(shape.to_ascii_lowercase().as_str(), "circle" | "ellipse");
+
+    if is_circle {
+        let cx = (wf - 1.0) * 0.5;
+        let cy = (hf - 1.0) * 0.5;
+        let (rx, ry) = if shape.eq_ignore_ascii_case("circle") {
+            let r = wf.min(hf) * 0.5;
+            (r.max(1.0), r.max(1.0))
+        } else {
+            ((wf * 0.5).max(1.0), (hf * 0.5).max(1.0))
+        };
+        let min_r = rx.min(ry);
+        for y in 0..h {
+            let dy = (y as f32 - cy) / ry;
+            for x in 0..w {
+                let dx = (x as f32 - cx) / rx;
+                let dist_px = (dx * dx + dy * dy).sqrt() * min_r;
+                let edge = min_r - dist_px;
+                let cov = (edge + 0.5).clamp(0.0, 1.0);
+                let px = img.get_pixel_mut(x, y);
+                px[3] = ((px[3] as f32) * cov).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    } else if radius > 0 {
+        let r = (radius as f32).min(wf * 0.5).min(hf * 0.5);
+        for y in 0..h {
+            let py = y as f32;
+            let cy = if py < r {
+                r - py
+            } else if py > hf - 1.0 - r {
+                py - (hf - 1.0 - r)
+            } else {
+                0.0
+            };
+            for x in 0..w {
+                let px_f = x as f32;
+                let cx = if px_f < r {
+                    r - px_f
+                } else if px_f > wf - 1.0 - r {
+                    px_f - (wf - 1.0 - r)
+                } else {
+                    0.0
+                };
+                if cx > 0.0 && cy > 0.0 {
+                    let dist = (cx * cx + cy * cy).sqrt();
+                    let cov = (r - dist + 0.5).clamp(0.0, 1.0);
+                    let px = img.get_pixel_mut(x, y);
+                    px[3] = ((px[3] as f32) * cov).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+}
+
 pub fn draw_rect(
     dst: &mut RgbaImage,
     x: i32,

@@ -17,6 +17,8 @@ pub struct DckLayer {
     pub raw: String,
     #[serde(default = "default_true")]
     pub visible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -36,6 +38,8 @@ pub struct DckSummaryLayer {
     pub op: String,
     pub raw: String,
     pub visible: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -149,6 +153,7 @@ impl DckDocument {
                 op: "canvas".to_string(),
                 raw: format!("canvas(w={},h={},color=#00000000)", parsed.width, parsed.height),
                 visible: true,
+                group: None,
             });
             if parsed.layers.is_empty() {
                 let png = encode_rgba_png(&parsed.composite_rgba, parsed.width, parsed.height)?;
@@ -158,10 +163,29 @@ impl DckDocument {
                     op: "overlay".to_string(),
                     raw: "overlay(src=\"psd://composite\",x=0,y=0)".to_string(),
                     visible: true,
+                    group: None,
                 });
             } else {
+                let mut folder_for_idx: Vec<Option<String>> = vec![None; parsed.layers.len()];
+                let mut stack: Vec<usize> = Vec::new();
                 for (idx, layer) in parsed.layers.iter().enumerate() {
-                    if layer.width == 0 || layer.height == 0 {
+                    match layer.folder_type {
+                        Some(3) => stack.push(idx),
+                        Some(1) | Some(2) => {
+                            if let Some(start_idx) = stack.pop() {
+                                let gname = layer.name.trim().to_string();
+                                for j in (start_idx + 1)..idx {
+                                    if parsed.layers[j].folder_type.is_none() && folder_for_idx[j].is_none() {
+                                        folder_for_idx[j] = Some(gname.clone());
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for (idx, layer) in parsed.layers.iter().enumerate() {
+                    if layer.folder_type.is_some() || layer.width == 0 || layer.height == 0 {
                         continue;
                     }
                     let asset_key = format!("psd://layer_{idx}");
@@ -173,14 +197,23 @@ impl DckDocument {
                     }
                     let op_f = (layer.opacity as f32) / 255.0;
                     let blend = BlendMode::name_from_psd_key(&layer.blend_key);
+                    let stroke_args = if let Some((sc, sw)) = layer.stroke {
+                        format!(
+                            ",stroke_color=#{:02X}{:02X}{:02X}{:02X},stroke_w={sw:.2}",
+                            sc[0], sc[1], sc[2], sc[3]
+                        )
+                    } else {
+                        String::new()
+                    };
                     doc.layers.push(DckLayer {
                         id,
                         op: "overlay".to_string(),
                         raw: format!(
-                            "overlay(src=\"{asset_key}\",x={},y={},opacity={op_f:.4},blend=\"{blend}\")",
+                            "overlay(src=\"{asset_key}\",x={},y={},opacity={op_f:.4},blend=\"{blend}\"{stroke_args})",
                             layer.left, layer.top
                         ),
                         visible: layer.visible,
+                        group: folder_for_idx[idx].clone(),
                     });
                 }
             }
@@ -212,6 +245,7 @@ impl DckDocument {
                     op: l.op.clone(),
                     raw: l.raw.clone(),
                     visible: l.visible,
+                    group: l.group.clone(),
                 })
                 .collect(),
         }

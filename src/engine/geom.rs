@@ -470,7 +470,117 @@ pub fn draw_shape(
                 }
             }
         }
-        _ => return Err(format!("Unknown shape '{kind}'; use rect|circle|ellipse|poly|star|line|arrow")),
+        "triangle" | "pentagon" | "hexagon" | "octagon" | "diamond" | "rhombus" => {
+            let auto_n = match kind.to_lowercase().as_str() {
+                "triangle" => 3,
+                "diamond" | "rhombus" => 4,
+                "pentagon" => 5,
+                "hexagon" => 6,
+                "octagon" => 8,
+                _ => points.max(3),
+            };
+            return draw_shape(dst, "poly", x, y, w, h, fill, stroke_color, stroke_w, auto_n, angle_deg);
+        }
+        "ring" | "donut" => {
+            let rx = (w as f32 * 0.5).max(1.0);
+            let ry = (h as f32 * 0.5).max(1.0);
+            let cx = x as f32 + rx;
+            let cy = y as f32 + ry;
+            let thick = if stroke_w > 0.0 { stroke_w } else { (rx.min(ry) * 0.28).max(3.0) };
+            let inner_r = (rx.min(ry) - thick).max(1.0);
+            let outer_r = rx.min(ry);
+            let pad = 2;
+            for py in (y - pad)..(y + h as i32 + pad) {
+                for px in (x - pad)..(x + w as i32 + pad) {
+                    let nx = (px as f32 - cx) / rx;
+                    let ny = (py as f32 - cy) / ry;
+                    let d = (nx * nx + ny * ny).sqrt() * outer_r;
+                    let cov_out = (outer_r - d + 0.5).clamp(0.0, 1.0);
+                    let cov_in = (d - inner_r + 0.5).clamp(0.0, 1.0);
+                    let cov = cov_out.min(cov_in);
+                    if cov > 0.01 {
+                        blend_px(dst, px, py, fill, cov);
+                    }
+                }
+            }
+        }
+        "pill" | "capsule" => {
+            let r = (w.min(h) as f32) * 0.5;
+            let pad = stroke_w.ceil() as i32 + 2;
+            for py in (y - pad)..(y + h as i32 + pad) {
+                let ly = (py - y) as f32;
+                let cy = if ly < r { r - ly } else if ly > h as f32 - 1.0 - r { ly - (h as f32 - 1.0 - r) } else { 0.0 };
+                for px in (x - pad)..(x + w as i32 + pad) {
+                    let lx = (px - x) as f32;
+                    let cx = if lx < r { r - lx } else if lx > w as f32 - 1.0 - r { lx - (w as f32 - 1.0 - r) } else { 0.0 };
+                    let sdf = if cx > 0.0 && cy > 0.0 {
+                        (cx * cx + cy * cy).sqrt() - r
+                    } else {
+                        let dx = (r - lx).max(lx - (w as f32 - 1.0 - r));
+                        let dy = (r - ly).max(ly - (h as f32 - 1.0 - r));
+                        dx.max(dy) - r
+                    };
+                    if sdf <= 0.5 {
+                        blend_px(dst, px, py, fill, (0.5 - sdf).clamp(0.0, 1.0));
+                    }
+                    if let Some(sc) = stroke_color {
+                        if stroke_w > 0.0 && sdf.abs() <= stroke_w * 0.5 + 0.5 {
+                            blend_px(dst, px, py, sc, (stroke_w * 0.5 + 0.5 - sdf.abs()).clamp(0.0, 1.0));
+                        }
+                    }
+                }
+            }
+        }
+        "heart" => {
+            let rx = (w as f32 * 0.5).max(1.0);
+            let ry = (h as f32 * 0.5).max(1.0);
+            let cx = x as f32 + rx;
+            let cy = y as f32 + ry * 1.08;
+            let scale = rx.min(ry);
+            let pad = stroke_w.ceil() as i32 + 2;
+            for py in (y - pad)..(y + h as i32 + pad) {
+                let ny = -((py as f32 - cy) / (ry * 0.85));
+                for px in (x - pad)..(x + w as i32 + pad) {
+                    let nx = (px as f32 - cx) / (rx * 0.85);
+                    let a = nx * nx + ny * ny - 1.0;
+                    let f = a * a * a - nx * nx * ny * ny * ny;
+                    let approx_px = f * scale * 0.35;
+                    if approx_px <= 0.5 {
+                        blend_px(dst, px, py, fill, (0.5 - approx_px).clamp(0.0, 1.0));
+                    }
+                    if let Some(sc) = stroke_color {
+                        if stroke_w > 0.0 && approx_px.abs() <= stroke_w * 0.5 + 0.5 {
+                            blend_px(dst, px, py, sc, (stroke_w * 0.5 + 0.5 - approx_px.abs()).clamp(0.0, 1.0));
+                        }
+                    }
+                }
+            }
+        }
+        "cross" | "plus" => {
+            let rx = w as f32 * 0.5;
+            let ry = h as f32 * 0.5;
+            let cx = x as f32 + rx;
+            let cy = y as f32 + ry;
+            let arm = (rx.min(ry) * 0.32).max(2.0);
+            let rad = angle_deg.to_radians();
+            let (ca, sa) = (rad.cos(), rad.sin());
+            let pad = 2;
+            for py in (y - pad)..(y + h as i32 + pad) {
+                for px in (x - pad)..(x + w as i32 + pad) {
+                    let dx = px as f32 - cx;
+                    let dy = py as f32 - cy;
+                    let lx = (dx * ca + dy * sa).abs();
+                    let ly = (-dx * sa + dy * ca).abs();
+                    let in_h = (lx - rx).max(ly - arm);
+                    let in_v = (lx - arm).max(ly - ry);
+                    let sdf = in_h.min(in_v);
+                    if sdf <= 0.5 {
+                        blend_px(dst, px, py, fill, (0.5 - sdf).clamp(0.0, 1.0));
+                    }
+                }
+            }
+        }
+        _ => return Err(format!("Unknown shape '{kind}'; use rect|circle|ellipse|poly|star|triangle|diamond|pentagon|hexagon|octagon|ring|pill|heart|cross|line|arrow")),
     }
     Ok(())
 }

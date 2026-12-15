@@ -7,8 +7,14 @@
 - **Zero-Vision Image Analysis:** Extracts dimensions, exposure/contrast stats, dominant color swatches, 8×8 edge/luminance grids, quiet-zone placement, and color/region-guided object localization without sending raw pixels through the LLM context.
 - **Smart Subject Isolation & Scaling:** Detects and isolates foreground subjects, supports in-place subject scaling/repositioning, background blur, and background replacement.
 - **Context-Aware Background Fill:** Reconstructs backgrounds seamlessly after object removal or subject repositioning.
-- **Open-Layer `.dck` Format & Pipe Editing:** Non-destructive, replayable layer pipelines with rich typography (RTL/LTR, inline style spans), shapes, blend modes, LUTs, color grading, and layer effects.
+- **Open-Layer `.dck` Format & Pipe Editing:** Non-destructive, replayable layer pipelines with rich typography (RTL/LTR, inline style spans), shapes, blend modes, LUTs, color grading, and layer effects. Saved as PSD-compatible `.dck` files so layered designs open directly in Photoshop.
 - **Token-Optimized MCP Protocol:** Compact JSON schemas and responses designed to minimize agent token consumption.
+
+## Photoshop Compatibility
+
+`.dck` files use the standard PSD format, preserving layer names, positions, opacity, blend modes, visibility, and stroke effects (text and filters are rasterized for exact visual parity). Open them in Photoshop via **File → Open As… → Photoshop**, or rename the extension to `.psd`.
+
+Kroma also embeds its non-destructive pipeline inside the file: reopening an untouched `.dck` restores all editable Kroma parameters, while files modified in Photoshop import the updated layers (`load('design.dck')` or `load('design.psd')`).
 
 ## MCP Tools
 
@@ -34,7 +40,7 @@
 ## Usage
 
 ```bash
-# Start MCP stdio server (also creates SKILL.md next to the binary if missing)
+# Start MCP stdio server
 decia-kroma
 
 # Analyze an image to compact JSON

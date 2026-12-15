@@ -9,11 +9,11 @@ use crate::engine::{
     inpaint::{build_hole_mask, harmonic_fill},
     inpaint_v2::content_aware_fill_precise,
     ops::{
-        adjust_image, apply_mask_alpha, blur_background_with_mask, crop_subject_with_mask,
-        draw_rect, draw_text_opts, make_gradient_canvas_ext, measure_text_opts,
-        overlay_rgba_masked, parse_hex_color, replace_background_by_border, resolve_anchor,
-        scale_subject_in_place, sharpen, smart_crop, take_font_warnings, vignette, BlendMode,
-        TextAlign, TextDir, TextOptions,
+        adjust_image, apply_mask_alpha, blur_background_with_mask, clip_rgba,
+        crop_subject_with_mask, draw_rect, draw_text_opts, make_gradient_canvas_ext,
+        measure_text_opts, overlay_rgba_masked, parse_hex_color, replace_background_by_border,
+        resolve_anchor, scale_subject_in_place, sharpen, smart_crop, take_font_warnings, vignette,
+        BlendMode, TextAlign, TextDir, TextOptions,
     },
     psd::PsdLayer,
     segment::segment_subject,
@@ -164,6 +164,17 @@ fn parse_f32(val: &str, name: &str) -> Result<f32, String> {
         .map_err(|_| format!("Invalid float for '{name}': '{val}'"))
 }
 
+fn matches_layer_target(layer: &DckLayer, target: &str) -> bool {
+    let t = target.trim();
+    if t == "all" || t == "*" {
+        return true;
+    }
+    t.split(',')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .any(|part| layer.id == part || layer.group.as_deref() == Some(part))
+}
+
 pub fn execute_pipeline(ws: &mut Workspace, pipeline: &str) -> Result<PipeResult, String> {
     let start = Instant::now();
     let raw_steps = split_top_level(pipeline, '|');
@@ -197,7 +208,8 @@ pub fn execute_pipeline(ws: &mut Workspace, pipeline: &str) -> Result<PipeResult
                 let path = get_arg(&step, "path", 0)
                     .ok_or_else(|| "load() requires a file path".to_string())?;
                 used_ws_id = None;
-                if path.to_lowercase().ends_with(".dck") {
+                let lower = path.to_lowercase();
+                if lower.ends_with(".dck") || lower.ends_with(".psd") {
                     let loaded = DckDocument::load_from_file(path)?;
                     active_doc = loaded;
                     current = Some(replay_doc(ws, &mut active_doc)?);
@@ -228,25 +240,65 @@ pub fn execute_pipeline(ws: &mut Workspace, pipeline: &str) -> Result<PipeResult
             "update_layer" => {
                 let target_id = get_arg(&step, "id", 0)
                     .ok_or_else(|| "update_layer() requires layer id".to_string())?;
-                let layer = active_doc
-                    .layers
-                    .iter_mut()
-                    .find(|l| l.id == target_id)
-                    .ok_or_else(|| format!("Layer '{target_id}' not found in document"))?;
-                let (merged, layer_warns) = merge_step_args(&layer.raw, &step)?;
-                layer.raw = merged;
-                warnings.extend(layer_warns);
+                let mut matched = 0usize;
+                for layer in active_doc.layers.iter_mut() {
+                    if matches_layer_target(layer, target_id) {
+                        let (merged, layer_warns) = merge_step_args(&layer.raw, &step)?;
+                        layer.raw = merged;
+                        warnings.extend(layer_warns);
+                        matched += 1;
+                    }
+                }
+                if matched == 0 {
+                    return Err(format!("Layer or group '{target_id}' not found in document"));
+                }
                 current = Some(replay_doc(ws, &mut active_doc)?);
             }
             "delete_layer" => {
                 let target_id = get_arg(&step, "id", 0)
                     .ok_or_else(|| "delete_layer() requires layer id".to_string())?;
                 let before = active_doc.layers.len();
-                active_doc.layers.retain(|l| l.id != target_id);
+                active_doc.layers.retain(|l| !matches_layer_target(l, target_id));
                 if active_doc.layers.len() == before {
-                    return Err(format!("Layer '{target_id}' not found in document"));
+                    return Err(format!("Layer or group '{target_id}' not found in document"));
                 }
                 current = Some(replay_doc(ws, &mut active_doc)?);
+            }
+            "group" => {
+                let gname = get_arg(&step, "name", 0)
+                    .ok_or_else(|| "group() requires group name".to_string())?
+                    .to_string();
+                let mut matched = 0usize;
+                if let (Some(from_id), Some(to_id)) = (step.named.get("from"), step.named.get("to")) {
+                    let s_idx = active_doc
+                        .layers
+                        .iter()
+                        .position(|l| l.id == from_id.as_str())
+                        .ok_or_else(|| format!("Layer '{from_id}' not found"))?;
+                    let e_idx = active_doc
+                        .layers
+                        .iter()
+                        .position(|l| l.id == to_id.as_str())
+                        .ok_or_else(|| format!("Layer '{to_id}' not found"))?;
+                    let (lo, hi) = if s_idx <= e_idx { (s_idx, e_idx) } else { (e_idx, s_idx) };
+                    for l in &mut active_doc.layers[lo..=hi] {
+                        l.group = Some(gname.clone());
+                        matched += 1;
+                    }
+                } else {
+                    let target_id = get_arg(&step, "id", 1)
+                        .or_else(|| step.named.get("layers").map(|s| s.as_str()))
+                        .ok_or_else(|| "group() requires id=\"L1,L2\" or from/to".to_string())?;
+                    for l in &mut active_doc.layers {
+                        if matches_layer_target(l, target_id) {
+                            l.group = Some(gname.clone());
+                            matched += 1;
+                        }
+                    }
+                }
+                if matched == 0 {
+                    return Err("group() matched 0 layers".to_string());
+                }
             }
             "move_layer" => {
                 let target_id = get_arg(&step, "id", 0)
@@ -354,12 +406,18 @@ pub fn execute_pipeline(ws: &mut Workspace, pipeline: &str) -> Result<PipeResult
                     Some(list) => {
                         let mut idxs = Vec::new();
                         for want in list.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
-                            let idx = active_doc
-                                .layers
-                                .iter()
-                                .position(|l| l.id == want)
-                                .ok_or_else(|| format!("Layer '{want}' not found in document"))?;
-                            idxs.push(idx);
+                            let mut found_any = false;
+                            for (i, l) in active_doc.layers.iter().enumerate() {
+                                if l.id == want || (is_drawable(&l.op) && l.group.as_deref() == Some(want)) {
+                                    if !idxs.contains(&i) {
+                                        idxs.push(i);
+                                    }
+                                    found_any = true;
+                                }
+                            }
+                            if !found_any {
+                                return Err(format!("Layer or group '{want}' not found in document"));
+                            }
                         }
                         idxs
                     }
@@ -434,15 +492,17 @@ pub fn execute_pipeline(ws: &mut Workspace, pipeline: &str) -> Result<PipeResult
             "toggle_layer" => {
                 let target_id = get_arg(&step, "id", 0)
                     .ok_or_else(|| "toggle_layer() requires layer id".to_string())?;
-                let layer = active_doc
-                    .layers
-                    .iter_mut()
-                    .find(|l| l.id == target_id)
-                    .ok_or_else(|| format!("Layer '{target_id}' not found in document"))?;
-                let vis = get_arg(&step, "visible", 1)
-                    .map(|v| v != "false" && v != "0")
-                    .unwrap_or(!layer.visible);
-                layer.visible = vis;
+                let vis_override = get_arg(&step, "visible", 1).map(|v| v != "false" && v != "0");
+                let mut matched = 0usize;
+                for layer in active_doc.layers.iter_mut() {
+                    if matches_layer_target(layer, target_id) {
+                        layer.visible = vis_override.unwrap_or(!layer.visible);
+                        matched += 1;
+                    }
+                }
+                if matched == 0 {
+                    return Err(format!("Layer or group '{target_id}' not found in document"));
+                }
                 current = Some(replay_doc(ws, &mut active_doc)?);
             }
             "duplicate_layer" => {
@@ -483,6 +543,7 @@ pub fn execute_pipeline(ws: &mut Workspace, pipeline: &str) -> Result<PipeResult
                             op: "load".to_string(),
                             raw: format!("load(\"{key}\")"),
                             visible: true,
+                            group: None,
                         });
                     }
                 }
@@ -694,6 +755,7 @@ pub fn render_psd_layers(
 ) -> Result<(Vec<PsdLayer>, RgbaImage), String> {
     let mut composite: Option<RgbaImage> = None;
     let mut psd_layers: Vec<PsdLayer> = Vec::new();
+    let mut psd_groups: Vec<Option<String>> = Vec::new();
     let layers = doc.layers.clone();
 
     for layer in &layers {
@@ -718,11 +780,14 @@ pub fn render_psd_layers(
                         blend_key: *b"norm",
                         visible: true,
                         stroke: None,
+                        folder_type: None,
                     };
                     if psd_layers.is_empty() {
                         psd_layers.push(l);
+                        psd_groups.push(layer.group.clone());
                     } else {
                         psd_layers[0] = l;
+                        psd_groups[0] = layer.group.clone();
                     }
                 }
             } else {
@@ -742,7 +807,9 @@ pub fn render_psd_layers(
                         blend_key: *b"norm",
                         visible: false,
                         stroke: None,
+                        folder_type: None,
                     });
+                    psd_groups.push(layer.group.clone());
                 }
             }
         } else if is_additive {
@@ -775,6 +842,17 @@ pub fn render_psd_layers(
                     }
                     layer_step.named.insert("blend".to_string(), "normal".to_string());
                 }
+                if let (Some(sc_s), Some(sw_s)) =
+                    (step.named.get("stroke_color"), step.named.get("stroke_w"))
+                {
+                    if let (Ok(sc), Ok(sw)) = (parse_hex_color(sc_s), parse_f32(sw_s, "stroke_w")) {
+                        if sw > 0.0 {
+                            psd_stroke = Some((sc.0, sw));
+                            layer_step.named.remove("stroke_color");
+                            layer_step.named.remove("stroke_w");
+                        }
+                    }
+                }
             } else if matches!(step.name.as_str(), "rect" | "shape" | "text") {
                 if let (Some(sc_s), Some(sw_s)) =
                     (step.named.get("stroke_color"), step.named.get("stroke_w"))
@@ -788,7 +866,7 @@ pub fn render_psd_layers(
                         }
                     }
                 }
-                if psd_stroke.is_none() {
+                if psd_stroke.is_none() && !step.named.contains_key("bg_color") {
                     if let Some(col_s) = step.named.get("color") {
                         if let Ok(c) = parse_hex_color(col_s) {
                             if c[3] < 255 {
@@ -819,7 +897,9 @@ pub fn render_psd_layers(
                     blend_key: psd_blend,
                     visible: layer.visible,
                     stroke: psd_stroke,
+                    folder_type: None,
                 });
+                psd_groups.push(layer.group.clone());
             }
 
             if layer.visible {
@@ -846,11 +926,14 @@ pub fn render_psd_layers(
                         blend_key: *b"norm",
                         visible: true,
                         stroke: None,
+                        folder_type: None,
                     };
                     if psd_layers.is_empty() {
                         psd_layers.push(l);
+                        psd_groups.push(layer.group.clone());
                     } else {
                         psd_layers[0] = l;
+                        psd_groups[0] = layer.group.clone();
                     }
                 }
             }
@@ -871,9 +954,71 @@ pub fn render_psd_layers(
             blend_key: *b"norm",
             visible: true,
             stroke: None,
+            folder_type: None,
+        });
+        psd_groups.push(None);
+    }
+
+    // Wrap grouped layers in PSD folder dividers (bottom-to-top: </Layer group> before, folder header after)
+    let mut final_layers: Vec<PsdLayer> = Vec::with_capacity(psd_layers.len() + 8);
+    let mut active_group: Option<String> = None;
+    let mut group_any_visible = true;
+    for (pl, grp) in psd_layers.into_iter().zip(psd_groups.into_iter()) {
+        if grp != active_group {
+            if let Some(gname) = active_group.take() {
+                final_layers.push(PsdLayer {
+                    name: gname,
+                    left: 0,
+                    top: 0,
+                    width: 0,
+                    height: 0,
+                    rgba: Vec::new(),
+                    opacity: 255,
+                    blend_key: *b"pass",
+                    visible: group_any_visible,
+                    stroke: None,
+                    folder_type: Some(1),
+                });
+            }
+            if let Some(ref gname) = grp {
+                final_layers.push(PsdLayer {
+                    name: "</Layer group>".to_string(),
+                    left: 0,
+                    top: 0,
+                    width: 0,
+                    height: 0,
+                    rgba: Vec::new(),
+                    opacity: 255,
+                    blend_key: *b"norm",
+                    visible: true,
+                    stroke: None,
+                    folder_type: Some(3),
+                });
+                active_group = Some(gname.clone());
+                group_any_visible = false;
+            }
+        }
+        if active_group.is_some() {
+            group_any_visible |= pl.visible;
+        }
+        final_layers.push(pl);
+    }
+    if let Some(gname) = active_group {
+        final_layers.push(PsdLayer {
+            name: gname,
+            left: 0,
+            top: 0,
+            width: 0,
+            height: 0,
+            rgba: Vec::new(),
+            opacity: 255,
+            blend_key: *b"pass",
+            visible: group_any_visible,
+            stroke: None,
+            folder_type: Some(1),
         });
     }
-    Ok((psd_layers, comp))
+    Ok((final_layers, comp))
 }
 
 fn replay_doc(ws: &mut Workspace, doc: &mut DckDocument) -> Result<RgbaImage, String> {
@@ -895,14 +1040,18 @@ fn allowed_params_for_op(op: &str) -> Option<&'static [&'static str]> {
         "text" => Some(&[
             "text", "content", "pos", "x", "y", "size", "color", "margin", "font", "align",
             "dir", "max_w", "tracking", "letter_spacing", "leading", "line_spacing",
-            "stroke_color", "stroke_w",
+            "stroke_color", "stroke_w", "bg_color", "bg_pad", "bg_radius",
         ]),
         "rect" => Some(&["x", "y", "w", "h", "color", "radius"]),
         "shape" => Some(&[
             "type", "kind", "x", "y", "w", "h", "color", "stroke_color", "stroke_w", "points",
             "angle", "radius",
         ]),
-        "overlay" => Some(&["src", "pos", "x", "y", "w", "h", "opacity", "blend", "margin", "mask"]),
+        "overlay" => Some(&[
+            "src", "pos", "x", "y", "w", "h", "opacity", "blend", "margin", "mask", "radius",
+            "clip", "stroke_color", "stroke_w",
+        ]),
+        "clip" => Some(&["shape", "type", "radius"]),
         "canvas" => Some(&["w", "h", "color", "color_bottom", "angle", "radial"]),
         "resize" | "smart_crop" => Some(&["w", "h"]),
         "crop" => Some(&["x", "y", "w", "h"]),
@@ -1504,6 +1653,32 @@ fn apply_single_step(
                     .unwrap_or(16);
                 replace_background_by_border(img, color, color_bottom, tol);
             }
+            "clip" => {
+                let img = current.as_mut().ok_or("No active image for clip()")?;
+                let first = get_arg(&step, "shape", 0).or_else(|| step.named.get("type").map(|s| s.as_str()));
+                let (shape, radius) = if let Some(f) = first {
+                    if let Ok(r) = f.parse::<u32>() {
+                        ("rounded", r)
+                    } else {
+                        let r = step
+                            .named
+                            .get("radius")
+                            .map(|v| parse_u32(v, "radius"))
+                            .transpose()?
+                            .unwrap_or(24);
+                        (f, r)
+                    }
+                } else {
+                    let r = step
+                        .named
+                        .get("radius")
+                        .map(|v| parse_u32(v, "radius"))
+                        .transpose()?
+                        .unwrap_or(24);
+                    ("rounded", r)
+                };
+                clip_rgba(img, shape, radius);
+            }
             "defringe" => {
                 let img = current.as_mut().ok_or("No active image for defringe()")?;
                 let radius = get_arg(&step, "radius", 0)
@@ -1548,6 +1723,16 @@ fn apply_single_step(
                     let nw = parse_u32(rw, "w")?;
                     let nh = parse_u32(rh, "h")?;
                     src_img = imageops::resize(&src_img, nw, nh, FilterType::Lanczos3);
+                }
+                let clip_shape = step.named.get("clip").map(|s| s.as_str()).unwrap_or("rounded");
+                let clip_radius = step
+                    .named
+                    .get("radius")
+                    .map(|v| parse_u32(v, "radius"))
+                    .transpose()?
+                    .unwrap_or(0);
+                if step.named.contains_key("clip") || clip_radius > 0 {
+                    clip_rgba(&mut src_img, clip_shape, clip_radius);
                 }
 
                 let (cw, ch) = img.dimensions();
@@ -1600,7 +1785,26 @@ fn apply_single_step(
                     .get("mask")
                     .map(|mid| ws.get_mask(mid).cloned())
                     .transpose()?;
-                overlay_rgba_masked(img, &src_img, x, y, opacity, blend, clip_mask.as_ref());
+                let mut draw_x = x;
+                let mut draw_y = y;
+                if let Some(sc_s) = step.named.get("stroke_color") {
+                    let sc = parse_hex_color(sc_s)?;
+                    let sw = step
+                        .named
+                        .get("stroke_w")
+                        .map(|v| parse_f32(v, "stroke_w"))
+                        .transpose()?
+                        .unwrap_or(2.0);
+                    if sw > 0.0 {
+                        let pad = sw.ceil() as u32 + 2;
+                        let mut padded = RgbaImage::new(src_img.width() + pad * 2, src_img.height() + pad * 2);
+                        imageops::overlay(&mut padded, &src_img, pad as i64, pad as i64);
+                        src_img = apply_layer_fx(&padded, 0, 0, 0.0, None, 0.0, None, sw, Some(sc));
+                        draw_x -= pad as i32;
+                        draw_y -= pad as i32;
+                    }
+                }
+                overlay_rgba_masked(img, &src_img, draw_x, draw_y, opacity, blend, clip_mask.as_ref());
             }
             "transform" => {
                 let img = current.as_ref().ok_or("No active image for transform()")?;
@@ -2014,6 +2218,26 @@ fn apply_single_step(
                     (x, y)
                 };
 
+                if let Some(bg_col_s) = step.named.get("bg_color") {
+                    let bg_col = parse_hex_color(bg_col_s)?;
+                    let pad = step
+                        .named
+                        .get("bg_pad")
+                        .map(|v| parse_i32(v, "bg_pad"))
+                        .transpose()?
+                        .unwrap_or_else(|| (size * 0.35).round().max(4.0) as i32);
+                    let pad_x = (pad as f32 * 1.35).round() as i32;
+                    let bg_rad = step
+                        .named
+                        .get("bg_radius")
+                        .map(|v| parse_u32(v, "bg_radius"))
+                        .transpose()?
+                        .unwrap_or(10);
+                    let rw = (tw as i32 + pad_x * 2).max(1) as u32;
+                    let rh = (th as i32 + pad * 2).max(1) as u32;
+                    draw_rect(img, x - pad_x, y - pad, rw, rh, bg_col, bg_rad);
+                }
+
                 draw_text_opts(img, content, x, y, &opts)?;
             }
             other => {
@@ -2032,6 +2256,7 @@ fn apply_single_step(
             op: step.name.clone(),
             raw: raw.to_string(),
             visible: true,
+            group: step.named.get("group").cloned(),
         });
     }
     Ok(())

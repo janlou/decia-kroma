@@ -15,6 +15,8 @@ pub struct PsdLayer {
     pub blend_key: [u8; 4],
     pub visible: bool,
     pub stroke: Option<([u8; 4], f32)>,
+    /// None = normal layer, Some(1) = open folder, Some(2) = closed folder, Some(3) = </Layer group>
+    pub folder_type: Option<u8>,
 }
 
 /// Parsed PSD file contents.
@@ -276,6 +278,14 @@ pub fn encode_psd(
             }
         }
 
+        // Tagged block: 'lsct' (Section Divider Setting for PSD Layer Folders)
+        if let Some(ft) = layer.folder_type {
+            extra.extend_from_slice(b"8BIM");
+            extra.extend_from_slice(b"lsct");
+            extra.extend_from_slice(&4u32.to_be_bytes());
+            extra.extend_from_slice(&(ft as u32).to_be_bytes());
+        }
+
         layer_info.extend_from_slice(&(extra.len() as u32).to_be_bytes());
         layer_info.extend_from_slice(&extra);
     }
@@ -489,6 +499,8 @@ pub fn decode_psd(data: &[u8]) -> Result<ParsedPsd, String> {
                 opacity: u8,
                 visible: bool,
                 name: String,
+                folder_type: Option<u8>,
+                stroke: Option<([u8; 4], f32)>,
             }
             let mut metas = Vec::with_capacity(lcnt);
             for i in 0..lcnt {
@@ -533,6 +545,8 @@ pub fn decode_psd(data: &[u8]) -> Result<ParsedPsd, String> {
                 pos += pascal_len + pad;
 
                 let mut unicode_name: Option<String> = None;
+                let mut folder_type: Option<u8> = None;
+                let mut stroke: Option<([u8; 4], f32)> = None;
                 while pos + 12 <= extra_end {
                     let sig = &data[pos..pos + 4];
                     if sig != b"8BIM" && sig != b"8B64" {
@@ -569,6 +583,18 @@ pub fn decode_psd(data: &[u8]) -> Result<ParsedPsd, String> {
                                 unicode_name = Some(trimmed);
                             }
                         }
+                    } else if key == b"lsct" && tlen >= 4 {
+                        let ft = u32::from_be_bytes([
+                            data[tstart],
+                            data[tstart + 1],
+                            data[tstart + 2],
+                            data[tstart + 3],
+                        ]);
+                        if matches!(ft, 1 | 2 | 3) {
+                            folder_type = Some(ft as u8);
+                        }
+                    } else if key == b"lfx2" {
+                        stroke = parse_lfx2_stroke(&data[tstart..tend]);
                     }
                     pos = tend + (tlen % 2);
                 }
@@ -584,6 +610,8 @@ pub fn decode_psd(data: &[u8]) -> Result<ParsedPsd, String> {
                     opacity,
                     visible,
                     name: unicode_name.unwrap_or(ascii_name),
+                    folder_type,
+                    stroke,
                 });
             }
 
@@ -635,7 +663,8 @@ pub fn decode_psd(data: &[u8]) -> Result<ParsedPsd, String> {
                     opacity: meta.opacity,
                     blend_key: meta.blend_key,
                     visible: meta.visible,
-                    stroke: None,
+                    stroke: meta.stroke,
+                    folder_type: meta.folder_type,
                 });
             }
         }
@@ -783,4 +812,49 @@ pub fn build_lfx2_stroke_block(stroke_color: [u8; 4], stroke_w: f32) -> Vec<u8> 
     write_desc_doub(&mut out, b"Bl  ", stroke_color[2] as f64);
 
     out
+}
+
+fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+fn read_f64_after(hay: &[u8], tag: &[u8]) -> Option<f64> {
+    let idx = find_subslice(hay, tag)?;
+    let start = idx + tag.len();
+    if start + 8 > hay.len() {
+        return None;
+    }
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&hay[start..start + 8]);
+    Some(f64::from_be_bytes(b))
+}
+
+/// Parse an enabled Stroke (`FrFX`) from a PSD `lfx2` tagged block.
+pub fn parse_lfx2_stroke(lfx: &[u8]) -> Option<([u8; 4], f32)> {
+    if let Some(idx) = find_subslice(lfx, b"masterFXSwitchbool") {
+        let b_pos = idx + b"masterFXSwitchbool".len();
+        if b_pos < lfx.len() && lfx[b_pos] == 0 {
+            return None;
+        }
+    }
+    let frfx_idx = find_subslice(lfx, b"FrFXObjc")?;
+    let sub = &lfx[frfx_idx..];
+    if let Some(en_idx) = find_subslice(sub, b"enabbool") {
+        let b_pos = en_idx + b"enabbool".len();
+        if b_pos >= sub.len() || sub[b_pos] == 0 {
+            return None;
+        }
+    }
+    let sz = read_f64_after(sub, b"Sz  UntF#Pxl")? as f32;
+    if sz <= 0.0 {
+        return None;
+    }
+    let opct = read_f64_after(sub, b"OpctUntF#Prc").unwrap_or(100.0);
+    let alpha = ((opct / 100.0) * 255.0).round().clamp(0.0, 255.0) as u8;
+    let clr_idx = find_subslice(sub, b"Clr Objc")?;
+    let clr = &sub[clr_idx..];
+    let r = read_f64_after(clr, b"Rd  doub").unwrap_or(0.0).round().clamp(0.0, 255.0) as u8;
+    let g = read_f64_after(clr, b"Grn doub").unwrap_or(0.0).round().clamp(0.0, 255.0) as u8;
+    let b = read_f64_after(clr, b"Bl  doub").unwrap_or(0.0).round().clamp(0.0, 255.0) as u8;
+    Some(([r, g, b, alpha], sz))
 }
