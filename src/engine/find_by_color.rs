@@ -64,7 +64,9 @@ pub fn parse_color_spec(spec: &str, tol: Option<f32>) -> Result<(Rgba<u8>, f32),
     }
     for (name, hex, default_tol) in NAMED_COLORS {
         if key == *name {
-            return Ok((hex_color(hex).unwrap(), tol.unwrap_or(*default_tol)));
+            if let Some(c) = hex_color(hex) {
+                return Ok((c, tol.unwrap_or(*default_tol)));
+            }
         }
     }
     Err(format!(

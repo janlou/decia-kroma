@@ -2,13 +2,13 @@ use crate::engine::{
     analyze::{analyze_rgba, SubjectInfo},
     doc::DckDocument,
     find_by_color::{find_by_color_hits, parse_color_spec, ColorMatchInfo},
+    ops::{detect_icc_profile, read_image_dpi, save_image_with_dpi},
     pipe::{execute_pipeline, render_psd_layers},
     segment::segment_subject,
     state::Workspace,
     subject::{locate_in_region, region_from_pos, region_from_quiet_zone},
     watermark::detect_watermark,
 };
-use image::DynamicImage;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 
@@ -43,7 +43,7 @@ fn tools_schema() -> Value {
         "tools": [
             {
                 "name": "analyze",
-                "description": "Load or inspect an image and return token-optimized metadata: dimensions, exposure/contrast, dominant colors, 8x8 edge/luma grids, quiet_zone, bg {corners, uniform, content_bbox}, and optional subject segmentation mask + bbox. With detect_subject, use find_by_color or region/pos to guide detection inside the image so no manual cropping is needed.",
+                "description": "Load or inspect an image and return token-optimized metadata: dimensions, exposure/contrast, dominant colors, 8x8 edge/luma grids, quiet_zone, bg {corners, uniform, content_bbox}, and optional subject segmentation mask + bbox. With detect_subject, use detect_color or region/pos to guide detection inside the image so no manual cropping is needed.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -62,7 +62,7 @@ fn tools_schema() -> Value {
             },
             {
                 "name": "edit",
-                "description": "Execute a compact pipe-separated image editing pipeline in memory. Ops: load(path), use(id), update_layer(id,...), delete_layer(id), move_layer(id,index), toggle_layer(id,visible?), duplicate_layer(id,new_id?), align(h?,v?,gap?,id?), canvas(w,h,color,color_bottom?,angle?,radial?), resize(w,h), crop(x,y,w,h), smart_crop(w,h), crop_subject(pad?,mask?), scale_subject(scale,pos?,mask?,fill=auto|patch|smooth|none|#hex), replace_bg(color,color_bottom?,tol=16), rotate(deg), flip(h|v), transform(skew_x?,skew_y?,perspective?), pad(top,right?,bottom?,left?,color?), trim(tol?), inpaint(x,y,w,h|box|mask,fill=patch|smooth), adjust(brightness,contrast,sat,exposure,warmth,vibrance,hue,lightness,shadows,highlights,gamma,black,white,tint), auto_color(mode=levels|contrast|wb), replace_color(from,to,tol?), lut(path,strength?), fx(type=sepia|invert|posterize|threshold|duotone|pixelate|grain|chromatic|high_pass|emboss|halftone|motion_blur|radial_blur,amount?,angle?,color_a?,color_b?), blur(sigma), sharpen(amount), vignette(strength), grayscale(), remove_bg(threshold,mask), blur_bg(sigma,mask), defringe(radius=1,thresh=200), mask_op(mask,op=feather|dilate|erode|invert,radius?), layer_fx(shadow_dx?,shadow_dy?,shadow_blur?,shadow_color?,glow_blur?,glow_color?,stroke_w?,stroke_color?), overlay(src,pos|x,y,w,h,opacity,blend,mask?), shape(type=rect|circle|ellipse|poly|star|line|arrow,x,y,w,h,color,stroke_color?,stroke_w?,points?,angle?,radius?), rect(x,y,w,h,color,radius), text(content,pos|x,y,size,color,margin,font,align=left|center|right,dir=auto|rtl|ltr,max_w,tracking=0,leading=0,stroke_color,stroke_w), watermark(text,size?,color?,angle?,spacing?,font?), save(id), export(path?,quality?,max_kb?,close=false). load()/export() auto-handle .dck open-layer files and raster formats. Any layer op accepts id=name. Pass bare font='Name' (auto-resolved from OS fonts; do not scan font dirs).",
+                "description": "Execute a compact pipe-separated image editing pipeline in memory. Ops: load(path), use(id), update_layer(id,...), delete_layer(id), move_layer(id,index), toggle_layer(id,visible?), duplicate_layer(id,new_id?), group(name,id|from,to), align(h?,v?,gap?,id?), canvas(w,h,color,color_bottom?,angle?,radial?,dpi?), collage(srcs,w?,h?,cols?,gap?,pad?,radius?,bg?), split_compare(before,after,pos?,dir=v|h,w?,h?,line_w?,line_color?,label_a?,label_b?), resize(w,h), crop(x,y,w,h), smart_crop(w,h), crop_subject(pad?,mask?), scale_subject(scale,pos?,mask?,fill=auto|patch|smooth|none|#hex), replace_bg(color,color_bottom?,tol=16), rotate(deg), flip(h|v), clip(shape=circle|rounded,radius?), fade(dir=bottom|top|left|right|radial,start?,end?), transform(skew_x?,skew_y?,perspective?), pad(top,right?,bottom?,left?,color?), trim(tol?), inpaint(x,y,w,h|box|mask,fill=patch|smooth,precision=low|medium|high), adjust(brightness,contrast,sat,exposure,warmth,vibrance,hue,lightness,shadows,highlights,gamma,black,white,tint), auto_color(mode=levels|contrast|wb), replace_color(from,to,tol?), lut(path,strength?), fx(type=sepia|invert|posterize|threshold|duotone|pixelate|grain|chromatic|high_pass|emboss|halftone|motion_blur|radial_blur,amount?,angle?,color_a?,color_b?), blur(sigma), sharpen(amount), vignette(strength), grayscale(), remove_bg(threshold,mask), blur_bg(sigma,mask), defringe(radius=1,thresh=200), mask_op(mask,op=feather|dilate|erode|invert,radius?), layer_fx(shadow_dx?,shadow_dy?,shadow_blur?,shadow_color?,glow_blur?,glow_color?,stroke_w?,stroke_color?), overlay(src,pos|x,y,w,h,opacity,blend,mask?,clip?,radius?,stroke_color?,stroke_w?,fade?,fade_start?,fade_end?), qr(data,pos|x,y,size?,color?,bg?,margin?,quiet?,radius?), shape(type=rect|circle|ellipse|poly|star|triangle|diamond|pentagon|hexagon|octagon|ring|pill|heart|cross|line|arrow,x,y,w,h,color,stroke_color?,stroke_w?,points?,angle?,radius?), rect(x,y,w,h,color,radius), text(content,pos|x,y,size,color,margin,font,align=left|center|right,dir=auto|rtl|ltr,max_w,tracking=0,leading=0,stroke_color,stroke_w,bg_color?,bg_pad?,bg_radius?), watermark(text,size?,color?,angle?,spacing?,font?), save(id), export(path?,quality?,max_kb?,dpi?,close=false). load()/export() auto-handle .dck open-layer files and raster formats. Any layer op accepts id=name. Pass bare font='Name' (auto-resolved from OS fonts; do not scan font dirs).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -100,6 +100,7 @@ fn tools_schema() -> Value {
                     "properties": {
                         "image_id": { "type": "string", "description": "Workspace image ID (or 'all' with close=true)" },
                         "path": { "type": "string", "description": "Destination file path (optional when close=true)" },
+                        "dpi": { "type": "number", "description": "Optional output DPI/PPI (e.g. 72, 150, 300) written to PSD/DCK, PNG pHYs, or JPEG JFIF" },
                         "close": { "type": "boolean", "description": "Close image/doc from workspace after export, or discard without path (default false)" }
                     },
                     "required": ["image_id"]
@@ -113,7 +114,8 @@ fn handle_tool_call(ws: &mut Workspace, name: &str, args: &Value) -> Value {
     match name {
         "analyze" => {
             if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
-                if path.to_lowercase().ends_with(".dck") {
+                let lower = path.to_lowercase();
+                if lower.ends_with(".dck") || lower.ends_with(".psd") {
                     return match DckDocument::load_from_file(path) {
                         Ok(doc) => match serde_json::to_string(&doc.to_analysis()) {
                             Ok(s) => tool_text(s, false),
@@ -279,6 +281,15 @@ fn handle_tool_call(ws: &mut Workspace, name: &str, args: &Value) -> Value {
                 }
             }
 
+            let raster_dpi = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .and_then(read_image_dpi)
+                .or_else(|| ws.docs.get(&image_id).and_then(|d| d.dpi));
+            let raster_icc = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .and_then(detect_icc_profile);
             let mut analysis = analyze_rgba(image_id, &img, None);
             analysis.found = found;
             analysis.subjects = if subjects.is_empty() { None } else { Some(subjects) };
@@ -292,8 +303,16 @@ fn handle_tool_call(ws: &mut Workspace, name: &str, args: &Value) -> Value {
                     });
                 }
             }
-            match serde_json::to_string(&analysis) {
-                Ok(s) => tool_text(s, false),
+            match serde_json::to_value(&analysis) {
+                Ok(mut val) => {
+                    if let Some(d) = raster_dpi {
+                        val["dpi"] = json!(d);
+                    }
+                    if let Some(icc) = raster_icc {
+                        val["icc_profile"] = json!(icc);
+                    }
+                    tool_text(val.to_string(), false)
+                }
                 Err(e) => tool_text(format!("Serialization error: {e}"), true),
             }
         }
@@ -313,7 +332,9 @@ fn handle_tool_call(ws: &mut Workspace, name: &str, args: &Value) -> Value {
                     if !res.closed && !res.image_id.is_empty() {
                         out["image_id"] = json!(res.image_id);
                     }
-                    if let Some(ref p) = res.exported_to {
+                    if res.exported_files.len() > 1 {
+                        out["exported_files"] = json!(res.exported_files);
+                    } else if let Some(ref p) = res.exported_to {
                         out["exported_to"] = json!(p);
                     }
                     if res.closed {
@@ -428,19 +449,28 @@ fn handle_tool_call(ws: &mut Workspace, name: &str, args: &Value) -> Value {
                 ws.clear();
                 return tool_text(json!({ "closed": "all" }).to_string(), false);
             }
+            let dpi_arg = args
+                .get("dpi")
+                .and_then(|v| v.as_f64())
+                .map(|d| (d as f32).clamp(1.0, 10000.0));
             let mut out = json!({});
             if let Some(path) = path_opt {
                 let save_res = if path.to_lowercase().ends_with(".dck") {
                     match ws.docs.get(image_id).cloned() {
-                        Some(mut doc) => match render_psd_layers(ws, &mut doc) {
-                            Ok((psd_layers, comp)) => {
-                                let (w, h) = comp.dimensions();
-                                doc.width = w;
-                                doc.height = h;
-                                doc.save_with_psd_layers(path, &psd_layers, &comp)
+                        Some(mut doc) => {
+                            if let Some(d) = dpi_arg {
+                                doc.dpi = Some(d);
                             }
-                            Err(e) => Err(e),
-                        },
+                            match render_psd_layers(ws, &mut doc) {
+                                Ok((psd_layers, comp)) => {
+                                    let (w, h) = comp.dimensions();
+                                    doc.width = w;
+                                    doc.height = h;
+                                    doc.save_with_psd_layers(path, &psd_layers, &comp)
+                                }
+                                Err(e) => Err(e),
+                            }
+                        }
                         None => Err(format!("No open-layer document for '{image_id}'")),
                     }
                 } else {
@@ -448,16 +478,8 @@ fn handle_tool_call(ws: &mut Workspace, name: &str, args: &Value) -> Value {
                         Ok(i) => i,
                         Err(e) => return tool_text(e, true),
                     };
-                    if path.to_lowercase().ends_with(".jpg")
-                        || path.to_lowercase().ends_with(".jpeg")
-                    {
-                        DynamicImage::ImageRgba8(img.clone())
-                            .to_rgb8()
-                            .save(path)
-                            .map_err(|e| e.to_string())
-                    } else {
-                        img.save(path).map_err(|e| e.to_string())
-                    }
+                    let eff_dpi = dpi_arg.or_else(|| ws.docs.get(image_id).and_then(|d| d.dpi));
+                    save_image_with_dpi(img, path, eff_dpi)
                 };
                 if let Err(e) = save_res {
                     return tool_text(format!("Failed to export '{path}': {e}"), true);

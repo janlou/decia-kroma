@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Read;
 
+/// Default document resolution (PPI) matching standard Photoshop documents.
+pub const DEFAULT_DPI: f32 = 72.0;
+
 fn default_true() -> bool {
     true
 }
@@ -26,6 +29,9 @@ pub struct DckDocument {
     pub version: u8,
     pub width: u32,
     pub height: u32,
+    /// Optional document resolution in DPI/PPI (preserved across PSD/DCK/PNG/JPEG)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpi: Option<f32>,
     pub layers: Vec<DckLayer>,
     /// Optional embedded PNG bytes keyed by original file path for portable .dck files
     #[serde(default)]
@@ -47,6 +53,8 @@ pub struct DckAnalysis {
     pub format: &'static str,
     pub width: u32,
     pub height: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dpi: Option<f32>,
     pub layer_count: usize,
     pub layers: Vec<DckSummaryLayer>,
 }
@@ -94,6 +102,7 @@ impl DckDocument {
             version: 1,
             width: 0,
             height: 0,
+            dpi: Some(DEFAULT_DPI),
             layers: Vec::new(),
             assets: HashMap::new(),
         }
@@ -124,7 +133,14 @@ impl DckDocument {
         };
         let meta_json =
             serde_json::to_vec(&meta).map_err(|e| format!("Failed to serialize .dck: {e}"))?;
-        let psd_bytes = encode_psd(w, h, psd_layers, composite.as_raw(), Some(&meta_json))?;
+        let psd_bytes = encode_psd(
+            w,
+            h,
+            psd_layers,
+            composite.as_raw(),
+            self.dpi.or(Some(DEFAULT_DPI)),
+            Some(&meta_json),
+        )?;
         std::fs::write(path, psd_bytes).map_err(|e| format!("Failed to write '{path}': {e}"))?;
         Ok(())
     }
@@ -135,8 +151,11 @@ impl DckDocument {
         if raw_bytes.starts_with(b"8BPS") {
             let parsed = decode_psd(&raw_bytes)?;
             if let Some(meta_bytes) = parsed.kroma_meta {
-                if let Ok(meta) = serde_json::from_slice::<KromaPsdMeta>(&meta_bytes) {
+                if let Ok(mut meta) = serde_json::from_slice::<KromaPsdMeta>(&meta_bytes) {
                     if meta.sig == compute_psd_sig(parsed.width, parsed.height, &parsed.layers) {
+                        if let Some(d) = parsed.dpi {
+                            meta.doc.dpi = Some(d);
+                        }
                         return Ok(meta.doc);
                     }
                 }
@@ -145,6 +164,7 @@ impl DckDocument {
                 version: 1,
                 width: parsed.width,
                 height: parsed.height,
+                dpi: parsed.dpi,
                 layers: Vec::new(),
                 assets: HashMap::new(),
             };
@@ -236,6 +256,7 @@ impl DckDocument {
             format: "dck",
             width: self.width,
             height: self.height,
+            dpi: self.dpi,
             layer_count: self.layers.len(),
             layers: self
                 .layers

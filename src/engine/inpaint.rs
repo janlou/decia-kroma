@@ -1891,7 +1891,9 @@ pub fn content_aware_fill(img: &mut RgbaImage, hole: &[u8]) {
     let mut pyr_dims = vec![(w, h)];
     let mut pyr_masks = vec![clean_hole.clone()];
     for _ in 0..3 {
-        let (pw, ph) = *pyr_dims.last().unwrap();
+        let Some(&(pw, ph)) = pyr_dims.last() else {
+            break;
+        };
         if pw.max(ph) <= 220 || pw <= 32 || ph <= 32 {
             break;
         }

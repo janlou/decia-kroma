@@ -2,19 +2,20 @@
 
 # Kroma by Decia
 
-**Kroma** (`v0.1.1`) by Decia is a lightweight, single-binary headless image editing engine and MCP server built in pure Rust for AI agents.
+**Kroma** (`v0.1.2`) by Decia is a lightweight, single-binary headless image editing engine and MCP server built in pure Rust for AI agents.
 
 ## Key Features
 
-- **Zero-Vision Image Analysis:** Extracts dimensions, exposure/contrast stats, dominant color swatches, 8×8 edge/luminance grids, quiet-zone placement, and color/region-guided object localization without sending raw pixels through the LLM context.
+- **Zero-Vision Image Analysis:** Extracts dimensions, DPI, ICC color profile, exposure/contrast stats, dominant color swatches, 8×8 edge/luminance grids, quiet-zone placement, and color/region-guided object localization without sending raw pixels through the LLM context.
 - **Smart Subject Isolation & Scaling:** Detects and isolates foreground subjects, supports in-place subject scaling/repositioning, background blur, and background replacement.
 - **Context-Aware Background Fill:** Reconstructs backgrounds seamlessly after object removal or subject repositioning.
-- **Open-Layer `.dck` Format & Pipe Editing:** Non-destructive, replayable layer pipelines with rich typography (RTL/LTR, inline style spans), shapes, blend modes, LUTs, color grading, and layer effects. Saved as PSD-compatible `.dck` files so layered designs open directly in Photoshop.
+- **Open-Layer `.dck` Format & Pipe Editing:** Non-destructive, replayable layer pipelines with rich typography (RTL/LTR, automatic mixed-script font fallback, inline style spans), shapes, blend modes, LUTs, color grading, QR codes, and layer effects. Saved as PSD-compatible `.dck` files so layered designs open directly in Photoshop.
+- **Wide Format & Color Support:** Read/write `PNG`, `JPEG`, `WebP`, `BMP`, `TIFF`, `GIF`, `ICO`, `PSD`, and `.dck`, with 8-bit Grayscale/RGB/CMYK PSD decoding, full DPI metadata propagation (`pHYs`, JFIF `APP0`, PSD `0x03ED`), and default `72 PPI` documents.
 - **Token-Optimized MCP Protocol:** Compact JSON schemas and responses designed to minimize agent token consumption.
 
 ## Photoshop Compatibility
 
-`.dck` files use the standard PSD format, preserving layer names, positions, opacity, blend modes, visibility, and stroke effects (text and filters are rasterized for exact visual parity). Open them in Photoshop via **File → Open As… → Photoshop**, or rename the extension to `.psd`.
+`.dck` files use the standard PSD format, preserving layer names, groups, positions, opacity, blend modes, visibility, resolution (`DPI`/`PPI`), live layer effects (**Stroke**, **Drop Shadow**, **Outer Glow** via `lfx2`), and **editable single-style text layers** (`TySh` with PostScript font names, multi-line paragraphs, and mixed-script font splitting). Open them in Photoshop via **File → Open As… → Photoshop**, or rename the extension to `.psd`.
 
 Kroma also embeds its non-destructive pipeline inside the file: reopening an untouched `.dck` restores all editable Kroma parameters, while files modified in Photoshop import the updated layers (`load('design.dck')` or `load('design.psd')`).
 
@@ -42,6 +43,9 @@ Kroma also embeds its non-destructive pipeline inside the file: reopening an unt
 ## Usage
 
 ```bash
+# Print version
+decia-kroma --version
+
 # Start MCP stdio server
 decia-kroma
 

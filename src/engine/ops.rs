@@ -888,6 +888,84 @@ fn try_read_valid_font(path: &Path) -> Option<Vec<u8>> {
     }
 }
 
+fn extract_postscript_name(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 12 {
+        return None;
+    }
+    let num_tables = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+    let mut name_off = 0usize;
+    let mut name_len = 0usize;
+    for i in 0..num_tables {
+        let rec = 12 + i * 16;
+        if rec + 16 > bytes.len() {
+            return None;
+        }
+        if &bytes[rec..rec + 4] == b"name" {
+            name_off = u32::from_be_bytes([bytes[rec + 8], bytes[rec + 9], bytes[rec + 10], bytes[rec + 11]]) as usize;
+            name_len = u32::from_be_bytes([bytes[rec + 12], bytes[rec + 13], bytes[rec + 14], bytes[rec + 15]]) as usize;
+            break;
+        }
+    }
+    if name_off == 0 || name_off + 6 > bytes.len() {
+        return None;
+    }
+    let end = name_off.saturating_add(name_len).min(bytes.len());
+    let table = &bytes[name_off..end];
+    let count = u16::from_be_bytes([table[2], table[3]]) as usize;
+    let str_off = u16::from_be_bytes([table[4], table[5]]) as usize;
+    let mut fallback: Option<String> = None;
+    for i in 0..count {
+        let rec = 6 + i * 12;
+        if rec + 12 > table.len() {
+            break;
+        }
+        let platform = u16::from_be_bytes([table[rec], table[rec + 1]]);
+        let encoding = u16::from_be_bytes([table[rec + 2], table[rec + 3]]);
+        let lang = u16::from_be_bytes([table[rec + 4], table[rec + 5]]);
+        let name_id = u16::from_be_bytes([table[rec + 6], table[rec + 7]]);
+        if name_id != 6 {
+            continue;
+        }
+        let slen = u16::from_be_bytes([table[rec + 8], table[rec + 9]]) as usize;
+        let soff = u16::from_be_bytes([table[rec + 10], table[rec + 11]]) as usize;
+        let start = str_off + soff;
+        let stop = start + slen;
+        if stop > table.len() {
+            continue;
+        }
+        let slice = &table[start..stop];
+        let decoded = if platform == 3 || platform == 0 {
+            let u16s: Vec<u16> = slice
+                .chunks_exact(2)
+                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16(&u16s).ok()
+        } else if platform == 1 && encoding == 0 {
+            Some(slice.iter().map(|&b| b as char).collect())
+        } else {
+            None
+        };
+        if let Some(s) = decoded.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            if platform == 3 && encoding == 1 && lang == 0x0409 {
+                return Some(s);
+            }
+            if fallback.is_none() {
+                fallback = Some(s);
+            }
+        }
+    }
+    fallback
+}
+
+/// Resolve the PostScript font name (`nameID == 6`) and PSD `FontType` (1 = TrueType, 0 = OTF/Type1)
+/// using the exact same font resolver used for rasterizing text layers.
+pub fn resolve_font_postscript_name(font_hint: Option<&str>) -> Option<(String, u8)> {
+    let bytes = load_font_bytes(font_hint).ok()?;
+    let ps_name = extract_postscript_name(&bytes)?;
+    let font_type = if bytes.starts_with(b"OTTO") { 0 } else { 1 };
+    Some((ps_name, font_type))
+}
+
 fn load_font_bytes(font_path: Option<&str>) -> Result<Vec<u8>, String> {
     if let Some(p) = font_path {
         let direct = Path::new(p);
@@ -1064,7 +1142,10 @@ fn parse_rich_text(
                 let inner = &rest[1..1 + close_rel];
                 let after_tag = &rest[2 + close_rel..];
                 if after_tag.contains("[/]") {
-                    let parent = &styles[*stack.last().unwrap()];
+                    let Some(&top_idx) = stack.last() else {
+                        break;
+                    };
+                    let parent = &styles[top_idx];
                     if let Some(new_style) = try_parse_open_tag(inner, parent, &mut font_cache) {
                         styles.push(new_style);
                         stack.push(styles.len() - 1);
@@ -1074,9 +1155,11 @@ fn parse_rich_text(
                 }
             }
         }
-        let ch = rest.chars().next().unwrap();
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
         let clen = ch.len_utf8();
-        let cur_style = *stack.last().unwrap();
+        let cur_style = stack.last().copied().unwrap_or(0);
         plain.push(ch);
         for _ in 0..clen {
             byte_style.push(cur_style);
@@ -1092,6 +1175,7 @@ struct ShapedGlyph {
     x: f32,
     y: f32,
     style_idx: usize,
+    font_idx: usize,
 }
 
 struct ShapedLine {
@@ -1101,6 +1185,39 @@ struct ShapedLine {
     glyphs: Vec<ShapedGlyph>,
 }
 
+fn ensure_fallback_font(
+    plain: &str,
+    byte_style: &[usize],
+    styles: &[SpanStyle],
+    font_cache: &mut Vec<(Option<String>, Vec<u8>)>,
+) -> Option<usize> {
+    let mut needs_fallback = false;
+    let parsed_fonts: Vec<Option<FontRef<'_>>> = font_cache
+        .iter()
+        .map(|(_, b)| FontRef::try_from_slice(b).ok())
+        .collect();
+    for (i, ch) in plain.char_indices() {
+        if ch.is_whitespace() || ch.is_control() {
+            continue;
+        }
+        let f_idx = styles[byte_style[i]].font_idx;
+        if let Some(Some(ref f)) = parsed_fonts.get(f_idx) {
+            if f.glyph_id(ch).0 == 0 {
+                needs_fallback = true;
+                break;
+            }
+        }
+    }
+    if !needs_fallback {
+        return None;
+    }
+    drop(parsed_fonts);
+    let fb_bytes = load_font_bytes(None).ok()?;
+    let idx = font_cache.len();
+    font_cache.push((None, fb_bytes));
+    Some(idx)
+}
+
 fn shape_line_rich(
     line: &str,
     line_styles: &[usize],
@@ -1108,6 +1225,7 @@ fn shape_line_rich(
     styles: &[SpanStyle],
     dir: TextDir,
     tracking: f32,
+    fallback_font_idx: Option<usize>,
 ) -> Result<ShapedLine, String> {
     let base_s = &styles[0];
     let base_font = FontRef::try_from_slice(&font_cache[base_s.font_idx].1)
@@ -1160,37 +1278,76 @@ fn shape_line_rich(
 
         for (sub_range, st_idx) in sub_runs {
             let st = &styles[st_idx];
-            let fbytes = &font_cache[st.font_idx].1;
-            let ab_font =
-                FontRef::try_from_slice(fbytes).map_err(|e| format!("Font error: {e}"))?;
-            let rb_face = rustybuzz::Face::from_slice(fbytes, 0)
-                .ok_or_else(|| "Invalid OpenType font".to_string())?;
-            let scaled = ab_font.as_scaled(PxScale::from(st.size));
-            max_h = max_h.max(scaled.height());
-            max_asc = max_asc.max(scaled.ascent());
-
-            let scale_factor = st.size / ab_font.height_unscaled().max(1.0);
             let segment = &line[sub_range];
+            let primary_bytes = &font_cache[st.font_idx].1;
+            let primary_ab =
+                FontRef::try_from_slice(primary_bytes).map_err(|e| format!("Font error: {e}"))?;
 
-            let mut buf = rustybuzz::UnicodeBuffer::new();
-            buf.push_str(segment);
-            buf.set_direction(if is_rtl {
-                rustybuzz::Direction::RightToLeft
+            // Split segment into contiguous font runs if any glyph is missing in the primary font.
+            let mut font_runs: Vec<(usize, &str)> = Vec::new();
+            if let Some(fb_idx) = fallback_font_idx.filter(|&fi| fi != st.font_idx) {
+                let mut cur_start = 0usize;
+                let mut cur_use_fb: Option<bool> = None;
+                for (off, ch) in segment.char_indices() {
+                    let use_fb = if ch.is_whitespace() || ch.is_control() {
+                        cur_use_fb.unwrap_or(false)
+                    } else {
+                        primary_ab.glyph_id(ch).0 == 0
+                    };
+                    match cur_use_fb {
+                        None => cur_use_fb = Some(use_fb),
+                        Some(prev) if prev != use_fb => {
+                            let fi = if prev { fb_idx } else { st.font_idx };
+                            font_runs.push((fi, &segment[cur_start..off]));
+                            cur_start = off;
+                            cur_use_fb = Some(use_fb);
+                        }
+                        _ => {}
+                    }
+                }
+                if cur_start < segment.len() {
+                    let fi = if cur_use_fb.unwrap_or(false) { fb_idx } else { st.font_idx };
+                    font_runs.push((fi, &segment[cur_start..]));
+                }
+                if is_rtl && font_runs.len() > 1 {
+                    font_runs.reverse();
+                }
             } else {
-                rustybuzz::Direction::LeftToRight
-            });
+                font_runs.push((st.font_idx, segment));
+            }
 
-            let output = rustybuzz::shape(&rb_face, &[], buf);
-            for (info, pos) in output.glyph_infos().iter().zip(output.glyph_positions().iter()) {
-                let gx = cursor_x + pos.x_offset as f32 * scale_factor;
-                let gy = -(pos.y_offset as f32 * scale_factor);
-                glyphs.push(ShapedGlyph {
-                    id: GlyphId(info.glyph_id as u16),
-                    x: gx,
-                    y: gy,
-                    style_idx: st_idx,
+            for (use_font_idx, run_text) in font_runs {
+                let fbytes = &font_cache[use_font_idx].1;
+                let ab_font =
+                    FontRef::try_from_slice(fbytes).map_err(|e| format!("Font error: {e}"))?;
+                let rb_face = rustybuzz::Face::from_slice(fbytes, 0)
+                    .ok_or_else(|| "Invalid OpenType font".to_string())?;
+                let scaled = ab_font.as_scaled(PxScale::from(st.size));
+                max_h = max_h.max(scaled.height());
+                max_asc = max_asc.max(scaled.ascent());
+
+                let scale_factor = st.size / ab_font.height_unscaled().max(1.0);
+                let mut buf = rustybuzz::UnicodeBuffer::new();
+                buf.push_str(run_text);
+                buf.set_direction(if is_rtl {
+                    rustybuzz::Direction::RightToLeft
+                } else {
+                    rustybuzz::Direction::LeftToRight
                 });
-                cursor_x += pos.x_advance as f32 * scale_factor + trk;
+
+                let output = rustybuzz::shape(&rb_face, &[], buf);
+                for (info, pos) in output.glyph_infos().iter().zip(output.glyph_positions().iter()) {
+                    let gx = cursor_x + pos.x_offset as f32 * scale_factor;
+                    let gy = -(pos.y_offset as f32 * scale_factor);
+                    glyphs.push(ShapedGlyph {
+                        id: GlyphId(info.glyph_id as u16),
+                        x: gx,
+                        y: gy,
+                        style_idx: st_idx,
+                        font_idx: use_font_idx,
+                    });
+                    cursor_x += pos.x_advance as f32 * scale_factor + trk;
+                }
             }
         }
     }
@@ -1209,6 +1366,7 @@ fn wrap_and_shape_rich(
     font_cache: &[(Option<String>, Vec<u8>)],
     styles: &[SpanStyle],
     opts: &TextOptions<'_>,
+    fallback_font_idx: Option<usize>,
 ) -> Result<Vec<ShapedLine>, String> {
     let mut shaped_lines = Vec::new();
     let mut offset = 0usize;
@@ -1226,6 +1384,7 @@ fn wrap_and_shape_rich(
                 styles,
                 opts.dir,
                 opts.tracking,
+                fallback_font_idx,
             )?);
             continue;
         };
@@ -1239,6 +1398,7 @@ fn wrap_and_shape_rich(
                 styles,
                 opts.dir,
                 opts.tracking,
+                fallback_font_idx,
             )?);
             continue;
         }
@@ -1271,6 +1431,7 @@ fn wrap_and_shape_rich(
                 styles,
                 opts.dir,
                 opts.tracking,
+                fallback_font_idx,
             )?;
             if test.width > mw_f {
                 shaped_lines.push(shape_line_rich(
@@ -1280,6 +1441,7 @@ fn wrap_and_shape_rich(
                     styles,
                     opts.dir,
                     opts.tracking,
+                    fallback_font_idx,
                 )?);
                 cur_start = wr.start;
                 cur_end = wr.end;
@@ -1294,14 +1456,16 @@ fn wrap_and_shape_rich(
             styles,
             opts.dir,
             opts.tracking,
+            fallback_font_idx,
         )?);
     }
     Ok(shaped_lines)
 }
 
 pub fn measure_text_opts(content: &str, opts: &TextOptions<'_>) -> Result<(u32, u32), String> {
-    let (plain, font_cache, styles, byte_style) = parse_rich_text(content, opts)?;
-    let lines = wrap_and_shape_rich(&plain, &byte_style, &font_cache, &styles, opts)?;
+    let (plain, mut font_cache, styles, byte_style) = parse_rich_text(content, opts)?;
+    let fb_idx = ensure_fallback_font(&plain, &byte_style, &styles, &mut font_cache);
+    let lines = wrap_and_shape_rich(&plain, &byte_style, &font_cache, &styles, opts, fb_idx)?;
     let max_w = lines.iter().map(|l| l.width).fold(0.0f32, f32::max);
     let leading_adj = opts.leading.clamp(-40.0, 100.0);
     let mut total_h = 0.0f32;
@@ -1364,8 +1528,9 @@ pub fn draw_text_opts(
     y: i32,
     opts: &TextOptions<'_>,
 ) -> Result<(), String> {
-    let (plain, font_cache, styles, byte_style) = parse_rich_text(content, opts)?;
-    let lines = wrap_and_shape_rich(&plain, &byte_style, &font_cache, &styles, opts)?;
+    let (plain, mut font_cache, styles, byte_style) = parse_rich_text(content, opts)?;
+    let fb_idx = ensure_fallback_font(&plain, &byte_style, &styles, &mut font_cache);
+    let lines = wrap_and_shape_rich(&plain, &byte_style, &font_cache, &styles, opts, fb_idx)?;
     let block_w = lines.iter().map(|l| l.width).fold(0.0f32, f32::max);
     let leading_adj = opts.leading.clamp(-40.0, 100.0);
 
@@ -1394,7 +1559,7 @@ pub fn draw_text_opts(
                         let angle = (i as f32) * std::f32::consts::FRAC_PI_4;
                         draw_single_glyph(
                             dst,
-                            &fonts[st.font_idx],
+                            &fonts[g.font_idx],
                             scale,
                             g.id,
                             line_x + g.x + angle.cos() * st.stroke_w,
@@ -1423,7 +1588,7 @@ pub fn draw_text_opts(
             let st = &styles[g.style_idx];
             draw_single_glyph(
                 dst,
-                &fonts[st.font_idx],
+                &fonts[g.font_idx],
                 PxScale::from(st.size),
                 g.id,
                 line_x + g.x,
@@ -1970,4 +2135,292 @@ pub fn render_qr_rgba(
         clip_rgba(&mut img, "rounded", radius);
     }
     Ok(img)
+}
+
+/// Standard IEEE 802.3 CRC-32 used by PNG chunks.
+fn png_crc32(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in chunk_type.iter().chain(data.iter()) {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+/// Detect an embedded ICC color profile in JPEG (`APP2 ICC_PROFILE`), PNG (`iCCP`), or WebP (`ICCP`).
+/// Returns the profile name/description when available (e.g. `"Display P3"`, `"Adobe RGB (1998)"`).
+pub fn detect_icc_profile(path: &str) -> Option<String> {
+    let data = std::fs::read(path).ok()?;
+    // PNG iCCP chunk: null-terminated profile name + compression method + zlib data
+    if data.len() > 33 && &data[0..8] == b"\x89PNG\r\n\x1a\n" {
+        let mut pos = 8usize;
+        while pos + 12 <= data.len() {
+            let len = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+            let ctype = &data[pos + 4..pos + 8];
+            let dstart = pos + 8;
+            let dend = dstart.checked_add(len)?;
+            if dend + 4 > data.len() {
+                break;
+            }
+            if ctype == b"iCCP" && len > 2 {
+                let payload = &data[dstart..dend];
+                if let Some(nul) = payload.iter().position(|&b| b == 0) {
+                    let name = String::from_utf8_lossy(&payload[..nul]).trim().to_string();
+                    return Some(if name.is_empty() { "embedded".to_string() } else { name });
+                }
+                return Some("embedded".to_string());
+            }
+            if ctype == b"IDAT" || ctype == b"IEND" {
+                break;
+            }
+            pos = dend + 4;
+        }
+        return None;
+    }
+    // JPEG APP2 ICC_PROFILE
+    if data.len() > 20 && data[0] == 0xFF && data[1] == 0xD8 {
+        let mut pos = 2usize;
+        while pos + 4 <= data.len() {
+            if data[pos] != 0xFF {
+                break;
+            }
+            let marker = data[pos + 1];
+            if marker == 0xDA || marker == 0xD9 {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([data[pos + 2], data[pos + 3]]) as usize;
+            if seg_len < 2 || pos + 2 + seg_len > data.len() {
+                break;
+            }
+            if marker == 0xE2 && seg_len >= 16 && &data[pos + 4..pos + 16] == b"ICC_PROFILE\0" {
+                let prof = &data[pos + 18..pos + 2 + seg_len];
+                // Try reading ASCII profile color space signature at offset 16..20 (e.g. "RGB ", "CMYK", "GRAY")
+                if prof.len() >= 20 {
+                    let cs = String::from_utf8_lossy(&prof[16..20]).trim().to_string();
+                    if !cs.is_empty() {
+                        return Some(format!("ICC ({cs})"));
+                    }
+                }
+                return Some("ICC".to_string());
+            }
+            pos += 2 + seg_len;
+        }
+        return None;
+    }
+    // WebP ICCP chunk
+    if data.len() > 20 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        let mut pos = 12usize;
+        while pos + 8 <= data.len() {
+            let chunk_len = u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]]) as usize;
+            let dstart = pos + 8;
+            let dend = dstart.checked_add(chunk_len)?;
+            if dend > data.len() {
+                break;
+            }
+            if &data[pos..pos + 4] == b"ICCP" {
+                let prof = &data[dstart..dend];
+                if prof.len() >= 20 {
+                    let cs = String::from_utf8_lossy(&prof[16..20]).trim().to_string();
+                    if !cs.is_empty() {
+                        return Some(format!("ICC ({cs})"));
+                    }
+                }
+                return Some("ICC".to_string());
+            }
+            pos = dend + (chunk_len % 2);
+        }
+    }
+    None
+}
+
+/// Read DPI metadata from PNG (`pHYs`) or JPEG (JFIF `APP0`) file headers.
+pub fn read_image_dpi(path: &str) -> Option<f32> {
+    let data = std::fs::read(path).ok()?;
+    // PNG signature
+    if data.len() > 33 && &data[0..8] == b"\x89PNG\r\n\x1a\n" {
+        let mut pos = 8usize;
+        while pos + 12 <= data.len() {
+            let len = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+            let ctype = &data[pos + 4..pos + 8];
+            let dstart = pos + 8;
+            let dend = dstart.checked_add(len)?;
+            if dend + 4 > data.len() {
+                break;
+            }
+            if ctype == b"pHYs" && len == 9 {
+                let ppm_x = u32::from_be_bytes([
+                    data[dstart],
+                    data[dstart + 1],
+                    data[dstart + 2],
+                    data[dstart + 3],
+                ]);
+                let unit = data[dstart + 8];
+                if unit == 1 && ppm_x > 0 {
+                    let dpi = ppm_x as f32 * 0.0254;
+                    return Some((dpi * 100.0).round() / 100.0);
+                }
+                return None;
+            }
+            if ctype == b"IDAT" || ctype == b"IEND" {
+                break;
+            }
+            pos = dend + 4;
+        }
+        return None;
+    }
+    // JPEG SOI + APP0 JFIF
+    if data.len() > 20 && data[0] == 0xFF && data[1] == 0xD8 {
+        let mut pos = 2usize;
+        while pos + 4 <= data.len() {
+            if data[pos] != 0xFF {
+                break;
+            }
+            let marker = data[pos + 1];
+            if marker == 0xDA || marker == 0xD9 {
+                break; // SOS or EOI
+            }
+            let seg_len = u16::from_be_bytes([data[pos + 2], data[pos + 3]]) as usize;
+            if seg_len < 2 || pos + 2 + seg_len > data.len() {
+                break;
+            }
+            if marker == 0xE0 && seg_len >= 16 && &data[pos + 4..pos + 9] == b"JFIF\0" {
+                let units = data[pos + 11];
+                let x_den = u16::from_be_bytes([data[pos + 12], data[pos + 13]]) as f32;
+                if x_den > 0.0 {
+                    let dpi = match units {
+                        1 => x_den,        // dots per inch
+                        2 => x_den * 2.54, // dots per cm
+                        _ => return None,
+                    };
+                    return Some((dpi * 100.0).round() / 100.0);
+                }
+            }
+            pos += 2 + seg_len;
+        }
+    }
+    None
+}
+
+/// Set or insert the JFIF APP0 DPI header inside an encoded JPEG buffer.
+pub fn set_jpeg_dpi(jpeg: Vec<u8>, dpi: f32) -> Vec<u8> {
+    if jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 || !dpi.is_finite() || dpi <= 0.0 {
+        return jpeg;
+    }
+    let dpi_u16 = dpi.round().clamp(1.0, 65535.0) as u16;
+    let d_bytes = dpi_u16.to_be_bytes();
+    let mut out = jpeg;
+    // Update existing APP0 JFIF segment right after SOI if present
+    if out.len() >= 20
+        && out[2] == 0xFF
+        && out[3] == 0xE0
+        && &out[6..11] == b"JFIF\0"
+    {
+        out[13] = 1; // units = dots per inch
+        out[14] = d_bytes[0];
+        out[15] = d_bytes[1];
+        out[16] = d_bytes[0];
+        out[17] = d_bytes[1];
+        return out;
+    }
+    // Otherwise insert a minimal 18-byte APP0 JFIF segment after SOI
+    let mut with_app0 = Vec::with_capacity(out.len() + 18);
+    with_app0.extend_from_slice(&out[0..2]); // FF D8
+    with_app0.extend_from_slice(&[
+        0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00,
+        0x01, 0x01, // version 1.1
+        0x01, // units = DPI
+        d_bytes[0], d_bytes[1], // Xdensity
+        d_bytes[0], d_bytes[1], // Ydensity
+        0x00, 0x00, // thumbnail w=0, h=0
+    ]);
+    with_app0.extend_from_slice(&out[2..]);
+    with_app0
+}
+
+/// Set or replace the PNG `pHYs` chunk inside an encoded PNG buffer.
+pub fn set_png_dpi(png: Vec<u8>, dpi: f32) -> Vec<u8> {
+    if png.len() < 33 || &png[0..8] != b"\x89PNG\r\n\x1a\n" || !dpi.is_finite() || dpi <= 0.0 {
+        return png;
+    }
+    let ppm = (dpi / 0.0254).round().clamp(1.0, u32::MAX as f32) as u32;
+    let ppm_b = ppm.to_be_bytes();
+    let phys_data = [
+        ppm_b[0], ppm_b[1], ppm_b[2], ppm_b[3],
+        ppm_b[0], ppm_b[1], ppm_b[2], ppm_b[3],
+        1u8, // meter
+    ];
+    let crc = png_crc32(b"pHYs", &phys_data);
+
+    let mut out = Vec::with_capacity(png.len() + 21);
+    out.extend_from_slice(&png[0..8]); // PNG signature
+    let mut pos = 8usize;
+    let mut inserted = false;
+    while pos + 12 <= png.len() {
+        let len = u32::from_be_bytes([png[pos], png[pos + 1], png[pos + 2], png[pos + 3]]) as usize;
+        let ctype = &png[pos + 4..pos + 8];
+        let chunk_end = match pos.checked_add(12 + len) {
+            Some(e) if e <= png.len() => e,
+            _ => {
+                out.extend_from_slice(&png[pos..]);
+                return out;
+            }
+        };
+        if ctype == b"pHYs" {
+            // Skip old pHYs chunk; we insert the new one after IHDR
+            pos = chunk_end;
+            continue;
+        }
+        out.extend_from_slice(&png[pos..chunk_end]);
+        if !inserted && ctype == b"IHDR" {
+            out.extend_from_slice(&9u32.to_be_bytes());
+            out.extend_from_slice(b"pHYs");
+            out.extend_from_slice(&phys_data);
+            out.extend_from_slice(&crc.to_be_bytes());
+            inserted = true;
+        }
+        pos = chunk_end;
+    }
+    if pos < png.len() {
+        out.extend_from_slice(&png[pos..]);
+    }
+    out
+}
+
+/// Save an RGBA image to PNG, JPEG, or other supported format with optional DPI metadata.
+pub fn save_image_with_dpi(img: &RgbaImage, path: &str, dpi: Option<f32>) -> Result<(), String> {
+    let lower = path.to_lowercase();
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        let rgb = image::DynamicImage::ImageRgba8(img.clone()).to_rgb8();
+        let mut buf = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut buf)
+            .encode_image(&rgb)
+            .map_err(|e| format!("JPEG encode error: {e}"))?;
+        if let Some(d) = dpi {
+            buf = set_jpeg_dpi(buf, d);
+        }
+        std::fs::write(path, buf).map_err(|e| format!("Failed to export '{path}': {e}"))
+    } else if lower.ends_with(".png") {
+        use image::ImageEncoder;
+        let mut buf = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut buf)
+            .write_image(
+                img.as_raw(),
+                img.width(),
+                img.height(),
+                image::ExtendedColorType::Rgba8,
+            )
+            .map_err(|e| format!("PNG encode error: {e}"))?;
+        if let Some(d) = dpi {
+            buf = set_png_dpi(buf, d);
+        }
+        std::fs::write(path, buf).map_err(|e| format!("Failed to export '{path}': {e}"))
+    } else {
+        img.save(path).map_err(|e| format!("Failed to export '{path}': {e}"))
+    }
 }

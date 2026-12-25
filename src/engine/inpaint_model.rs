@@ -315,7 +315,7 @@ fn tile_starts(len: usize) -> Vec<usize> {
         s += step;
     }
     let last = len - TILE;
-    if *starts.last().unwrap() != last {
+    if starts.last().copied() != Some(last) {
         starts.push(last);
     }
     starts

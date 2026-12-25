@@ -11,11 +11,13 @@ use crate::engine::{
     ops::{
         adjust_image, apply_mask_alpha, blend_masked_rgba, blur_background_with_mask, clip_rgba,
         crop_subject_with_mask, draw_rect, draw_text_opts, fade_rgba, make_gradient_canvas_ext,
-        measure_text_opts, open_rgba_oriented, overlay_rgba_masked, parse_hex_color, render_qr_rgba,
-        replace_background_by_border, resolve_anchor, scale_subject_in_place, sharpen, smart_crop,
-        take_font_warnings, vignette, BlendMode, TextAlign, TextDir, TextOptions,
+        measure_text_opts, open_rgba_oriented, overlay_rgba_masked, parse_hex_color,
+        read_image_dpi, render_qr_rgba, replace_background_by_border, resolve_anchor,
+        resolve_font_postscript_name, save_image_with_dpi, scale_subject_in_place, set_jpeg_dpi,
+        sharpen, smart_crop, take_font_warnings, vignette, BlendMode, TextAlign, TextDir,
+        TextOptions,
     },
-    psd::PsdLayer,
+    psd::{PsdGlow, PsdLayer, PsdShadow, PsdTextData},
     segment::segment_subject,
     state::Workspace,
 };
@@ -35,6 +37,7 @@ pub struct PipeResult {
     pub steps_executed: usize,
     pub elapsed_ms: u128,
     pub exported_to: Option<String>,
+    pub exported_files: Vec<String>,
     pub closed: bool,
     pub warnings: Vec<String>,
 }
@@ -175,6 +178,46 @@ fn matches_layer_target(layer: &DckLayer, target: &str) -> bool {
         .any(|part| layer.id == part || layer.group.as_deref() == Some(part))
 }
 
+fn bind_workspace_image(
+    ws: &Workspace,
+    id: &str,
+    current: &mut Option<RgbaImage>,
+    current_id: &mut Option<String>,
+    used_ws_id: &mut Option<String>,
+    active_doc: &mut DckDocument,
+) -> Result<(), String> {
+    let img = ws.get_image(id)?.clone();
+    let (w, h) = img.dimensions();
+    let img_png = if ws.docs.contains_key(id) {
+        None
+    } else {
+        encode_rgba_png(&img).ok()
+    };
+    *current = Some(img);
+    // Non-destructive: do NOT overwrite source id unless save(id) is called
+    *current_id = None;
+    *used_ws_id = Some(id.to_string());
+    if let Some(doc) = ws.docs.get(id) {
+        *active_doc = doc.clone();
+    } else {
+        *active_doc = DckDocument::new();
+        active_doc.width = w;
+        active_doc.height = h;
+        let key = format!("__ws__{id}");
+        if let Some(png) = img_png {
+            active_doc.assets.insert(key.clone(), png);
+            active_doc.layers.push(DckLayer {
+                id: "L0".to_string(),
+                op: "load".to_string(),
+                raw: format!("load(\"{key}\")"),
+                visible: true,
+                group: None,
+            });
+        }
+    }
+    Ok(())
+}
+
 pub fn execute_pipeline(ws: &mut Workspace, pipeline: &str) -> Result<PipeResult, String> {
     let start = Instant::now();
     let raw_steps = split_top_level(pipeline, '|');
@@ -187,6 +230,7 @@ pub fn execute_pipeline(ws: &mut Workspace, pipeline: &str) -> Result<PipeResult
     let mut used_ws_id: Option<String> = None;
     let mut active_doc = DckDocument::new();
     let mut exported_to: Option<String> = None;
+    let mut exported_files: Vec<String> = Vec::new();
     let mut close_after = false;
     let mut warnings: Vec<String> = Vec::new();
     let _ = take_font_warnings();
@@ -194,6 +238,36 @@ pub fn execute_pipeline(ws: &mut Workspace, pipeline: &str) -> Result<PipeResult
 
     for raw in raw_steps {
         let step = parse_step(&raw)?;
+        let is_source_op = matches!(
+            step.name.as_str(),
+            "load" | "load_dck" | "use" | "canvas" | "collage" | "split_compare"
+        );
+        if !is_source_op && current.is_none() && active_doc.layers.is_empty() {
+            if ws.images.len() == 1 {
+                if let Some(only_id) = ws.images.keys().next().cloned() {
+                    bind_workspace_image(
+                        ws,
+                        &only_id,
+                        &mut current,
+                        &mut current_id,
+                        &mut used_ws_id,
+                        &mut active_doc,
+                    )?;
+                }
+            } else if ws.images.is_empty() {
+                return Err(
+                    "No active image or document in pipeline. Start with load(path) or canvas(w,h)."
+                        .to_string(),
+                );
+            } else {
+                let mut ids: Vec<String> = ws.images.keys().cloned().collect();
+                ids.sort();
+                return Err(format!(
+                    "No active image selected in pipeline. Start with use(image_id) — open: {}",
+                    ids.join(", ")
+                ));
+            }
+        }
         match step.name.as_str() {
             "load_dck" => {
                 let path = get_arg(&step, "path", 0)
@@ -215,6 +289,9 @@ pub fn execute_pipeline(ws: &mut Workspace, pipeline: &str) -> Result<PipeResult
                     current = Some(replay_doc(ws, &mut active_doc)?);
                     current_id = None;
                 } else {
+                    if let Some(d) = read_image_dpi(path) {
+                        active_doc.dpi = Some(d);
+                    }
                     apply_single_step(
                         ws,
                         &mut current,
@@ -236,6 +313,7 @@ pub fn execute_pipeline(ws: &mut Workspace, pipeline: &str) -> Result<PipeResult
                 active_doc.height = h;
                 active_doc.save_with_psd_layers(path, &psd_layers, &comp)?;
                 exported_to = Some(path.to_string());
+                exported_files.push(path.to_string());
             }
             "update_layer" => {
                 let target_id = get_arg(&step, "id", 0)
@@ -523,30 +601,14 @@ pub fn execute_pipeline(ws: &mut Workspace, pipeline: &str) -> Result<PipeResult
             "use" => {
                 let id = get_arg(&step, "id", 0)
                     .ok_or_else(|| "use() requires an image id".to_string())?;
-                let img = ws.get_image(id)?.clone();
-                current = Some(img);
-                // Non-destructive: do NOT overwrite source id unless save(id) is called
-                current_id = None;
-                used_ws_id = Some(id.to_string());
-                if let Some(doc) = ws.docs.get(id) {
-                    active_doc = doc.clone();
-                } else {
-                    active_doc = DckDocument::new();
-                    let (w, h) = current.as_ref().unwrap().dimensions();
-                    active_doc.width = w;
-                    active_doc.height = h;
-                    let key = format!("__ws__{id}");
-                    if let Ok(png) = encode_rgba_png(current.as_ref().unwrap()) {
-                        active_doc.assets.insert(key.clone(), png);
-                        active_doc.layers.push(DckLayer {
-                            id: "L0".to_string(),
-                            op: "load".to_string(),
-                            raw: format!("load(\"{key}\")"),
-                            visible: true,
-                            group: None,
-                        });
-                    }
-                }
+                bind_workspace_image(
+                    ws,
+                    id,
+                    &mut current,
+                    &mut current_id,
+                    &mut used_ws_id,
+                    &mut active_doc,
+                )?;
             }
             "save" => {
                 let img = current.as_ref().ok_or("No active image for save()")?;
@@ -581,6 +643,16 @@ pub fn execute_pipeline(ws: &mut Workspace, pipeline: &str) -> Result<PipeResult
                         .get("max_kb")
                         .map(|v| parse_u32(v, "max_kb"))
                         .transpose()?;
+                    let dpi_arg = step
+                        .named
+                        .get("dpi")
+                        .map(|v| parse_f32(v, "dpi"))
+                        .transpose()?
+                        .map(|d| d.clamp(1.0, 10000.0));
+                    if let Some(d) = dpi_arg {
+                        active_doc.dpi = Some(d);
+                    }
+                    let eff_dpi = dpi_arg.or(active_doc.dpi);
                     let lower = path.to_lowercase();
                     if lower.ends_with(".dck") {
                         let (psd_layers, comp) = render_psd_layers(ws, &mut active_doc)?;
@@ -600,6 +672,9 @@ pub fn execute_pipeline(ws: &mut Workspace, pipeline: &str) -> Result<PipeResult
                                 JpegEncoder::new_with_quality(&mut buf, mid)
                                     .encode_image(&rgb)
                                     .map_err(|e| format!("JPEG encode error: {e}"))?;
+                                if let Some(d) = eff_dpi {
+                                    buf = set_jpeg_dpi(buf, d);
+                                }
                                 if buf.len() <= target_bytes || mid == lo {
                                     best_buf = buf;
                                     if lo == hi {
@@ -612,22 +687,28 @@ pub fn execute_pipeline(ws: &mut Workspace, pipeline: &str) -> Result<PipeResult
                             }
                             std::fs::write(path, best_buf)
                                 .map_err(|e| format!("Failed to export '{path}': {e}"))?;
-                        } else if let Some(q) = quality {
-                            let mut buf = Vec::new();
-                            JpegEncoder::new_with_quality(&mut buf, q)
-                                .encode_image(&rgb)
-                                .map_err(|e| format!("JPEG encode error: {e}"))?;
-                            std::fs::write(path, buf)
-                                .map_err(|e| format!("Failed to export '{path}': {e}"))?;
                         } else {
-                            rgb.save(path)
+                            let mut buf = Vec::new();
+                            if let Some(q) = quality {
+                                JpegEncoder::new_with_quality(&mut buf, q)
+                                    .encode_image(&rgb)
+                                    .map_err(|e| format!("JPEG encode error: {e}"))?;
+                            } else {
+                                JpegEncoder::new(&mut buf)
+                                    .encode_image(&rgb)
+                                    .map_err(|e| format!("JPEG encode error: {e}"))?;
+                            }
+                            if let Some(d) = eff_dpi {
+                                buf = set_jpeg_dpi(buf, d);
+                            }
+                            std::fs::write(path, buf)
                                 .map_err(|e| format!("Failed to export '{path}': {e}"))?;
                         }
                     } else {
-                        img.save(path)
-                            .map_err(|e| format!("Failed to export '{path}': {e}"))?;
+                        save_image_with_dpi(img, path, eff_dpi)?;
                     }
                     exported_to = Some(path.to_string());
+                    exported_files.push(path.to_string());
                 }
                 if close {
                     close_after = true;
@@ -674,6 +755,7 @@ pub fn execute_pipeline(ws: &mut Workspace, pipeline: &str) -> Result<PipeResult
         steps_executed,
         elapsed_ms: start.elapsed().as_millis(),
         exported_to,
+        exported_files,
         closed: close_after,
         warnings,
     })
@@ -778,6 +860,9 @@ pub fn render_psd_layers(
                         blend_key: *b"norm",
                         visible: true,
                         stroke: None,
+                        shadow: None,
+                        glow: None,
+                        text: None,
                         folder_type: None,
                     };
                     if psd_layers.is_empty() {
@@ -805,6 +890,9 @@ pub fn render_psd_layers(
                         blend_key: *b"norm",
                         visible: false,
                         stroke: None,
+                        shadow: None,
+                        glow: None,
+                        text: None,
                         folder_type: None,
                     });
                     psd_groups.push(layer.group.clone());
@@ -884,6 +972,92 @@ pub fn render_psd_layers(
             apply_single_step(ws, &mut layer_buf, doc, &layer_step, &layer.raw, false, &mut no_hint)?;
             if let Some(ref lb) = layer_buf {
                 let (left, top, bw, bh, rgba) = crop_tight_rgba(lb);
+                let psd_text = if step.name == "text" && !step.named.contains_key("bg_color") {
+                    let raw_content = get_arg(&step, "text", 0)
+                        .or_else(|| step.named.get("content").map(|s| s.as_str()))
+                        .unwrap_or("");
+                    let content = raw_content.replace("\\n", "\n");
+                    if !content.is_empty() && !content.contains("[/]") && bw > 0 && bh > 0 {
+                        let size_px = step
+                            .named
+                            .get("size")
+                            .and_then(|v| parse_f32(v, "size").ok())
+                            .unwrap_or(36.0)
+                            .max(1.0);
+                        let dpi = doc.dpi.unwrap_or(72.0).max(1.0) as f64;
+                        let size_pt = (size_px as f64) * 72.0 / dpi;
+                        let color = step
+                            .named
+                            .get("color")
+                            .and_then(|s| parse_hex_color(s).ok())
+                            .map(|c| [c[0], c[1], c[2], if psd_opacity < 255 { 255 } else { c[3] }])
+                            .unwrap_or([255, 255, 255, 255]);
+                        let align_str = step.named.get("align").map(|s| s.as_str()).unwrap_or(
+                            if step.named.contains_key("pos") { "center" } else { "left" }
+                        );
+                        let justification = match align_str {
+                            "right" => 1u8,
+                            "center" => 2u8,
+                            _ => 0u8,
+                        };
+                        let tracking_px = step
+                            .named
+                            .get("tracking")
+                            .or_else(|| step.named.get("letter_spacing"))
+                            .and_then(|v| parse_f32(v, "tracking").ok())
+                            .unwrap_or(0.0);
+                        let tracking = ((tracking_px / size_px) * 1000.0).round() as i32;
+                        let leading_px = step
+                            .named
+                            .get("leading")
+                            .or_else(|| step.named.get("line_spacing"))
+                            .and_then(|v| parse_f32(v, "leading").ok())
+                            .unwrap_or(0.0);
+                        let leading_pt = if leading_px > 0.0 {
+                            (leading_px as f64) * 72.0 / dpi
+                        } else {
+                            0.0
+                        };
+                        let is_rtl = match step.named.get("dir").map(|s| s.as_str()) {
+                            Some("rtl") => true,
+                            Some("ltr") => false,
+                            _ => content.chars().any(|c| {
+                                matches!(c as u32, 0x0600..=0x06FF | 0x0750..=0x077F | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF)
+                            }),
+                        };
+                        let font_hint = step.named.get("font").map(|s| s.as_str());
+                        let (font_ps_name, font_type) = resolve_font_postscript_name(font_hint)
+                            .unwrap_or_else(|| ("ArialMT".to_string(), 1));
+                        let tx = match justification {
+                            1 => (left as f64) + (bw as f64),
+                            2 => (left as f64) + (bw as f64) * 0.5,
+                            _ => left as f64,
+                        };
+                        let ty = (top as f64) + (size_px as f64 * 0.80);
+                        let bl = (left as f64) - tx;
+                        let bt = (top as f64) - ty;
+                        let br = bl + (bw as f64);
+                        let bb = bt + (bh as f64);
+                        Some(PsdTextData {
+                            text: content,
+                            font_ps_name,
+                            font_type,
+                            size_pt,
+                            color,
+                            justification,
+                            tx,
+                            ty,
+                            bounds: [bl, bt, br, bb],
+                            tracking,
+                            leading_pt,
+                            is_rtl,
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 psd_layers.push(PsdLayer {
                     name: layer.id.clone(),
                     left,
@@ -895,6 +1069,9 @@ pub fn render_psd_layers(
                     blend_key: psd_blend,
                     visible: layer.visible,
                     stroke: psd_stroke,
+                    shadow: None,
+                    glow: None,
+                    text: psd_text,
                     folder_type: None,
                 });
                 psd_groups.push(layer.group.clone());
@@ -905,6 +1082,31 @@ pub fn render_psd_layers(
                 apply_single_step(ws, &mut composite, doc, &step, &layer.raw, false, &mut no_hint)?;
             }
         } else if layer.visible {
+            if step.name == "layer_fx" && psd_layers.len() > 1 {
+                if let Some(last_pl) = psd_layers.last_mut() {
+                    if let Some(sc_s) = step.named.get("shadow_color") {
+                        if let Ok(sc) = parse_hex_color(sc_s) {
+                            let sdx = step.named.get("shadow_dx").and_then(|v| parse_i32(v, "shadow_dx").ok()).unwrap_or(6);
+                            let sdy = step.named.get("shadow_dy").and_then(|v| parse_i32(v, "shadow_dy").ok()).unwrap_or(6);
+                            let sblur = step.named.get("shadow_blur").and_then(|v| parse_f32(v, "shadow_blur").ok()).unwrap_or(8.0);
+                            last_pl.shadow = Some(PsdShadow { color: sc.0, dx: sdx, dy: sdy, blur: sblur });
+                        }
+                    }
+                    if let Some(gc_s) = step.named.get("glow_color") {
+                        if let Ok(gc) = parse_hex_color(gc_s) {
+                            let gblur = step.named.get("glow_blur").and_then(|v| parse_f32(v, "glow_blur").ok()).unwrap_or(10.0);
+                            last_pl.glow = Some(PsdGlow { color: gc.0, blur: gblur });
+                        }
+                    }
+                    if let (Some(sc_s), Some(sw_s)) = (step.named.get("stroke_color"), step.named.get("stroke_w")) {
+                        if let (Ok(sc), Ok(sw)) = (parse_hex_color(sc_s), parse_f32(sw_s, "stroke_w")) {
+                            if sw > 0.0 {
+                                last_pl.stroke = Some((sc.0, sw));
+                            }
+                        }
+                    }
+                }
+            }
             let mut no_hint = None;
             apply_single_step(ws, &mut composite, doc, &step, &layer.raw, false, &mut no_hint)?;
             if let Some(ref comp) = composite {
@@ -924,6 +1126,9 @@ pub fn render_psd_layers(
                         blend_key: *b"norm",
                         visible: true,
                         stroke: None,
+                        shadow: None,
+                        glow: None,
+                        text: None,
                         folder_type: None,
                     };
                     if psd_layers.is_empty() {
@@ -952,6 +1157,9 @@ pub fn render_psd_layers(
             blend_key: *b"norm",
             visible: true,
             stroke: None,
+            shadow: None,
+            glow: None,
+            text: None,
             folder_type: None,
         });
         psd_groups.push(None);
@@ -975,6 +1183,9 @@ pub fn render_psd_layers(
                     blend_key: *b"pass",
                     visible: group_any_visible,
                     stroke: None,
+                    shadow: None,
+                    glow: None,
+                    text: None,
                     folder_type: Some(1),
                 });
             }
@@ -990,6 +1201,9 @@ pub fn render_psd_layers(
                     blend_key: *b"norm",
                     visible: true,
                     stroke: None,
+                    shadow: None,
+                    glow: None,
+                    text: None,
                     folder_type: Some(3),
                 });
                 active_group = Some(gname.clone());
@@ -1013,6 +1227,9 @@ pub fn render_psd_layers(
             blend_key: *b"pass",
             visible: group_any_visible,
             stroke: None,
+            shadow: None,
+            glow: None,
+            text: None,
             folder_type: Some(1),
         });
     }
@@ -1060,7 +1277,7 @@ fn allowed_params_for_op(op: &str) -> Option<&'static [&'static str]> {
             "before", "after", "pos", "dir", "w", "h", "line_w", "line_color", "label_a",
             "label_b",
         ]),
-        "canvas" => Some(&["w", "h", "color", "color_bottom", "angle", "radial"]),
+        "canvas" => Some(&["w", "h", "color", "color_bottom", "angle", "radial", "dpi"]),
         "resize" | "smart_crop" => Some(&["w", "h"]),
         "crop" => Some(&["x", "y", "w", "h"]),
         "crop_subject" => Some(&["pad", "mask"]),
@@ -1349,6 +1566,10 @@ fn apply_single_step(
                     get_arg(&step, "h", 1).ok_or("canvas() requires h")?,
                     "h",
                 )?;
+                if let Some(d_str) = step.named.get("dpi") {
+                    let d = parse_f32(d_str, "dpi")?.clamp(1.0, 10000.0);
+                    active_doc.dpi = Some(d);
+                }
                 let color = if let Some(c) = get_arg(&step, "color", 2) {
                     parse_hex_color(c)?
                 } else {

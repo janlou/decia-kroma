@@ -228,7 +228,9 @@ pub fn inpaint_rgba(
             best = Some(s);
         }
     }
-    let synth = best.unwrap();
+    let Some(synth) = best else {
+        return Err("Inpaint failed to synthesize any candidate".to_string());
+    };
 
     // --- seam removal + grain ---------------------------------------------------------------
     let mut out_lab = finalize(&levels[0], &synth, threads);
@@ -552,7 +554,9 @@ fn downsample(l: &Level) -> Level {
 fn build_pyramid(lab: Vec<V3>, hole: Vec<bool>, w: usize, h: usize) -> Vec<Level> {
     let mut levels = vec![Level { w, h, lab, hole }];
     loop {
-        let l = levels.last().unwrap();
+        let Some(l) = levels.last() else {
+            break;
+        };
         let area = l.hole.iter().filter(|&&b| b).count();
         if (area <= 900 && l.w * l.h <= 40_000) || levels.len() >= 10 || l.w.min(l.h) / 2 < 24 {
             break;
@@ -791,7 +795,9 @@ fn criminisi(lvl: &Level, est: &mut [V3], r: i32, threads: usize) -> bool {
     let mut filled: Vec<bool> = lvl.hole.iter().map(|&b| !b).collect();
     let mut conf: Vec<f32> = filled.iter().map(|&f| if f { 1.0 } else { 0.0 }).collect();
     let mut remaining = lvl.hole.iter().filter(|&&b| b).count();
-    let (by0, by1) = row_range(&lvl.hole, lvl.w).unwrap();
+    let Some((by0, by1)) = row_range(&lvl.hole, lvl.w) else {
+        return false;
+    };
     let (mut bx0, mut bx1) = (w, 0);
     for y in 0..h {
         for x in 0..w {
@@ -919,7 +925,7 @@ fn criminisi(lvl: &Level, est: &mut [V3], r: i32, threads: usize) -> bool {
                     })
                 })
                 .collect();
-            hs.into_iter().map(|h| h.join().unwrap()).collect()
+            hs.into_iter().filter_map(|h| h.join().ok()).collect()
         });
         let best = results.into_iter().fold((f32::INFINITY, 0u32), |a, b| if b.0 < a.0 { b } else { a });
         let (sx, sy) = ((best.1 as i32) % w, (best.1 as i32) / w);
@@ -1431,7 +1437,9 @@ fn process_level(
         return LevelOut { est, nnf: None, votes: None, energy: f32::INFINITY };
     }
     let tmask = hd;
-    let (ty0, ty1) = row_range(&tmask, w).unwrap();
+    let Some((ty0, ty1)) = row_range(&tmask, w) else {
+        return LevelOut { est, nnf: None, votes: None, energy: f32::INFINITY };
+    };
 
     let depth = hole_depth(&lvl.hole, w, h);
     let wgt: Vec<f32> = (0..n)
@@ -1504,7 +1512,7 @@ fn process_level(
             }
             let cmin = costs.iter().cloned().fold(f32::INFINITY, f32::min);
             let k75 = (costs.len() * 3) / 4;
-            let (_, p75, _) = costs.select_nth_unstable_by(k75, |a, b| a.partial_cmp(b).unwrap());
+            let (_, p75, _) = costs.select_nth_unstable_by(k75, |a, b| a.total_cmp(b));
             let sigma2 = (*p75 - cmin).max(1.0);
             let mut qw = vec![0f32; n];
             let mut mats = vec![[1.0, 0.0, 0.0, 1.0]; n];
@@ -1738,7 +1746,7 @@ fn mad_sigma(v: &mut Vec<f32>) -> f32 {
         *x = x.abs();
     }
     let k = v.len() / 2;
-    let (_, m, _) = v.select_nth_unstable_by(k, |a, b| a.partial_cmp(b).unwrap());
+    let (_, m, _) = v.select_nth_unstable_by(k, |a, b| a.total_cmp(b));
     *m / 0.6745
 }
 
