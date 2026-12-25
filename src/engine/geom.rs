@@ -350,6 +350,52 @@ fn dist_to_segment(px: f32, py: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
     ((px - proj_x).powi(2) + (py - proj_y).powi(2)).sqrt()
 }
 
+/// Draw an anti-aliased outer stroke around a (optionally rounded) rectangle.
+pub fn draw_rect_stroke(
+    dst: &mut RgbaImage,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    radius: u32,
+    stroke_color: Rgba<u8>,
+    stroke_w: f32,
+) {
+    if w == 0 || h == 0 || stroke_w <= 0.0 {
+        return;
+    }
+    let hw = w as f32 * 0.5;
+    let hh = h as f32 * 0.5;
+    let r = (radius as f32).min(hw).min(hh);
+    let cx = x as f32 + hw;
+    let cy = y as f32 + hh;
+    let pad = stroke_w.ceil() as i32 + 2;
+    let (dw, dh) = (dst.width() as i32, dst.height() as i32);
+    let x0 = (x - pad).max(0);
+    let y0 = (y - pad).max(0);
+    let x1 = (x + w as i32 + pad).min(dw);
+    let y1 = (y + h as i32 + pad).min(dh);
+
+    for py in y0..y1 {
+        let qy = (py as f32 + 0.5 - cy).abs() - (hh - r);
+        for px in x0..x1 {
+            let qx = (px as f32 + 0.5 - cx).abs() - (hw - r);
+            let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+            let inside = qx.max(qy).min(0.0);
+            let sdf = outside + inside - r;
+            // Match Photoshop's OutF stroke: [0, stroke_w] with smooth 1px AA edges
+            if sdf >= -0.5 && sdf <= stroke_w + 0.5 {
+                let cov_in = (sdf + 0.5).clamp(0.0, 1.0);
+                let cov_out = (stroke_w + 0.5 - sdf).clamp(0.0, 1.0);
+                let cov = cov_in.min(cov_out);
+                if cov > 0.004 {
+                    blend_px(dst, px, py, stroke_color, cov);
+                }
+            }
+        }
+    }
+}
+
 pub fn draw_shape(
     dst: &mut RgbaImage,
     kind: &str,
@@ -411,20 +457,27 @@ pub fn draw_shape(
             }
             let pad = stroke_w.ceil() as i32 + 2;
             for py in (y - pad)..(y + h as i32 + pad) {
+                let fy = py as f32 + 0.5;
                 for px in (x - pad)..(x + w as i32 + pad) {
-                    if point_in_poly(px as f32 + 0.5, py as f32 + 0.5, &verts) {
-                        blend_px(dst, px, py, fill, 1.0);
+                    let fx = px as f32 + 0.5;
+                    let mut min_d = f32::INFINITY;
+                    for i in 0..verts.len() {
+                        let a = verts[i];
+                        let b = verts[(i + 1) % verts.len()];
+                        min_d = min_d.min(dist_to_segment(fx, fy, a, b));
+                    }
+                    let inside = point_in_poly(fx, fy, &verts);
+                    let sdf = if inside { -min_d } else { min_d };
+                    if sdf <= 0.5 {
+                        let cov = (0.5 - sdf).clamp(0.0, 1.0);
+                        if cov > 0.004 {
+                            blend_px(dst, px, py, fill, cov);
+                        }
                     }
                     if let Some(sc) = stroke_color {
-                        if stroke_w > 0.0 {
-                            let mut min_d = f32::INFINITY;
-                            for i in 0..verts.len() {
-                                let a = verts[i];
-                                let b = verts[(i + 1) % verts.len()];
-                                min_d = min_d.min(dist_to_segment(px as f32 + 0.5, py as f32 + 0.5, a, b));
-                            }
-                            if min_d <= stroke_w * 0.5 + 0.5 {
-                                let cov = (stroke_w * 0.5 + 0.5 - min_d).clamp(0.0, 1.0);
+                        if stroke_w > 0.0 && min_d <= stroke_w * 0.5 + 0.5 {
+                            let cov = (stroke_w * 0.5 + 0.5 - min_d).clamp(0.0, 1.0);
+                            if cov > 0.004 {
                                 blend_px(dst, px, py, sc, cov);
                             }
                         }

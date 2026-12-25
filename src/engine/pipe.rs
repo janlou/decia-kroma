@@ -3,8 +3,8 @@ use crate::engine::{
     color::{adjust_advanced, apply_cube_lut, apply_fx, auto_color, replace_color, AdjustParams},
     doc::{DckDocument, DckLayer},
     geom::{
-        apply_layer_fx, defringe_alpha, draw_shape, draw_watermark_grid, mask_op, pad_image,
-        perspective_warp, rotate_any, skew_image, trim_image,
+        apply_layer_fx, defringe_alpha, draw_rect_stroke, draw_shape, draw_watermark_grid,
+        mask_op, pad_image, perspective_warp, rotate_any, skew_image, trim_image,
     },
     inpaint::{build_hole_mask, harmonic_fill},
     inpaint_v2::content_aware_fill_precise,
@@ -940,19 +940,29 @@ pub fn render_psd_layers(
                     }
                 }
             } else if matches!(step.name.as_str(), "rect" | "shape" | "text") {
-                if let (Some(sc_s), Some(sw_s)) =
-                    (step.named.get("stroke_color"), step.named.get("stroke_w"))
-                {
-                    if let (Ok(sc), Ok(sw)) = (parse_hex_color(sc_s), parse_f32(sw_s, "stroke_w"))
+                let is_ring = step.name == "shape"
+                    && get_arg(&step, "type", 0)
+                        .or_else(|| step.named.get("kind").map(|s| s.as_str()))
+                        .map_or(false, |k| {
+                            k.eq_ignore_ascii_case("ring") || k.eq_ignore_ascii_case("donut")
+                        });
+                if !is_ring {
+                    if let (Some(sc_s), Some(sw_s)) =
+                        (step.named.get("stroke_color"), step.named.get("stroke_w"))
                     {
-                        if sw > 0.0 {
-                            psd_stroke = Some((sc.0, sw));
-                            layer_step.named.remove("stroke_color");
-                            layer_step.named.remove("stroke_w");
+                        if let (Ok(sc), Ok(sw)) = (parse_hex_color(sc_s), parse_f32(sw_s, "stroke_w"))
+                        {
+                            if sw > 0.0 {
+                                psd_stroke = Some((sc.0, sw));
+                                layer_step.named.remove("stroke_color");
+                                layer_step.named.remove("stroke_w");
+                            }
                         }
                     }
                 }
-                if psd_stroke.is_none() && !step.named.contains_key("bg_color") {
+                if (psd_stroke.is_none() || matches!(step.name.as_str(), "rect" | "shape"))
+                    && !step.named.contains_key("bg_color")
+                {
                     if let Some(col_s) = step.named.get("color") {
                         if let Ok(c) = parse_hex_color(col_s) {
                             if c[3] < 255 {
@@ -2561,7 +2571,23 @@ fn apply_single_step(
                         .map(|v| parse_u32(v, "radius"))
                         .transpose()?
                         .unwrap_or(0);
+                    let sc = step
+                        .named
+                        .get("stroke_color")
+                        .map(|s| parse_hex_color(s))
+                        .transpose()?;
+                    let sw = step
+                        .named
+                        .get("stroke_w")
+                        .map(|v| parse_f32(v, "stroke_w"))
+                        .transpose()?
+                        .unwrap_or(if sc.is_some() { 2.0 } else { 0.0 });
                     draw_rect(img, x, y, w, h, color, radius);
+                    if let Some(sc_val) = sc {
+                        if sw > 0.0 {
+                            draw_rect_stroke(img, x, y, w, h, radius, sc_val, sw);
+                        }
+                    }
                 } else {
                     let sc = step
                         .named
