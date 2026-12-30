@@ -2,7 +2,7 @@
 
 # Kroma by Decia
 
-**Kroma** (`v0.1.2`) by Decia is a lightweight, single-binary headless image editing engine and MCP server built in pure Rust for AI agents.
+**Kroma** (`v0.1.3`) by Decia is a lightweight, single-binary headless image editing engine and MCP server built in pure Rust for AI agents.
 
 ## Key Features
 
@@ -38,7 +38,7 @@ Kroma also embeds its non-destructive pipeline inside the file: reopening an unt
 | <img src="assets/showcase/horse_type2.jpg" width="220"/> | <img src="assets/showcase/horse_type2_edited.jpg" width="220"/> | Scale the horse down to 50% anchored at the bottom and fill the background |
 | <img src="assets/showcase/cat.jpeg" width="220"/> | <img src="assets/showcase/cat_edited.jpg" width="220"/> | Remove the watermark text at the bottom |
 | <img src="assets/showcase/red_mug.jpg" width="220"/> | <img src="assets/showcase/red_mug_edited.jpg" width="220"/> | Remove the red mug from the table |
-| No input image | <img src="assets/showcase/promo_orbit.jpg" width="220"/> | With your own design and idea create promotional card using Kroma |
+| No input image | <img src="assets/showcase/promo_orbit.jpg" width="220"/> | Create a dreamy twilight landscape in pure code with misty mountains, aurora, and a calm lake |
 
 ## Usage
 

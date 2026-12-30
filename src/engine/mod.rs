@@ -3,6 +3,7 @@ pub mod color;
 pub mod doc;
 pub mod find_by_color;
 pub mod geom;
+pub mod html;
 pub mod inpaint;
 pub mod inpaint_model;
 pub mod inpaint_v2;

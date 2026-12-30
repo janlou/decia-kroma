@@ -48,6 +48,10 @@ pub struct DckSummaryLayer {
     pub group: Option<String>,
 }
 
+pub fn html_asset_key(id: &str) -> String {
+    format!("html://{id}")
+}
+
 #[derive(Serialize)]
 pub struct DckAnalysis {
     pub format: &'static str,
@@ -56,7 +60,16 @@ pub struct DckAnalysis {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dpi: Option<f32>,
     pub layer_count: usize,
+    pub has_html: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub html_layers: Vec<String>,
     pub layers: Vec<DckSummaryLayer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub html_sources: Option<HashMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub html_exported: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub html_bytes: Option<usize>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -251,24 +264,178 @@ impl DckDocument {
             .map_err(|e| format!("Corrupt .dck payload in '{path}': {e}"))
     }
 
+    pub fn get_html_source(&self, layer: &DckLayer) -> Option<String> {
+        let key = html_asset_key(&layer.id);
+        if let Some(bytes) = self.assets.get(&key) {
+            if let Ok(s) = std::str::from_utf8(bytes) {
+                return Some(s.to_string());
+            }
+        }
+        // Fallback for legacy .dck files that stored inline code="..." or src="..." in layer.raw
+        if let Some(src_val) = extract_raw_quoted_arg(&layer.raw, "src") {
+            if let Some(bytes) = self.assets.get(&src_val) {
+                if let Ok(s) = std::str::from_utf8(bytes) {
+                    return Some(s.to_string());
+                }
+            }
+            if let Ok(s) = std::fs::read_to_string(&src_val) {
+                return Some(s);
+            }
+        }
+        extract_raw_quoted_arg(&layer.raw, "code")
+    }
+
     pub fn to_analysis(&self) -> DckAnalysis {
-        DckAnalysis {
+        self.to_analysis_with_html(false, None, None)
+            .unwrap_or_else(|_| DckAnalysis {
+                format: "dck",
+                width: self.width,
+                height: self.height,
+                dpi: self.dpi,
+                layer_count: self.layers.len(),
+                has_html: false,
+                html_layers: Vec::new(),
+                layers: Vec::new(),
+                html_sources: None,
+                html_exported: None,
+                html_bytes: None,
+            })
+    }
+
+    pub fn to_analysis_with_html(
+        &self,
+        include_html: bool,
+        html_layer: Option<&str>,
+        html_out: Option<&str>,
+    ) -> Result<DckAnalysis, String> {
+        let html_layers: Vec<String> = self
+            .layers
+            .iter()
+            .filter(|l| l.op == "html")
+            .map(|l| l.id.clone())
+            .collect();
+        let has_html = !html_layers.is_empty();
+
+        let mut html_sources: Option<HashMap<String, String>> = None;
+        let mut html_exported: Option<String> = None;
+        let mut html_bytes: Option<usize> = None;
+
+        if let Some(out_path) = html_out {
+            if !has_html {
+                return Err("Document contains no html layers".to_string());
+            }
+            let target_layer = if let Some(req_id) = html_layer {
+                self.layers
+                    .iter()
+                    .find(|l| l.op == "html" && l.id == req_id)
+                    .ok_or_else(|| format!("HTML layer '{req_id}' not found in document"))?
+            } else {
+                self.layers
+                    .iter()
+                    .find(|l| l.op == "html")
+                    .ok_or_else(|| "Document contains no html layers".to_string())?
+            };
+            let src = self
+                .get_html_source(target_layer)
+                .ok_or_else(|| format!("HTML source for layer '{}' is missing", target_layer.id))?;
+            if let Some(parent) = std::path::Path::new(out_path).parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("Failed to create directory for '{out_path}': {e}"))?;
+                }
+            }
+            std::fs::write(out_path, src.as_bytes())
+                .map_err(|e| format!("Failed to write HTML to '{out_path}': {e}"))?;
+            html_bytes = Some(src.len());
+            html_exported = Some(out_path.to_string());
+        }
+
+        if include_html && has_html {
+            let mut map = HashMap::new();
+            for l in &self.layers {
+                if l.op != "html" {
+                    continue;
+                }
+                if let Some(req_id) = html_layer {
+                    if l.id != req_id {
+                        continue;
+                    }
+                }
+                if let Some(src) = self.get_html_source(l) {
+                    map.insert(l.id.clone(), src);
+                }
+            }
+            if !map.is_empty() {
+                html_sources = Some(map);
+            }
+        }
+
+        let layers = self
+            .layers
+            .iter()
+            .map(|l| {
+                let compact_raw = if l.op == "html" {
+                    let sz = self
+                        .assets
+                        .get(&html_asset_key(&l.id))
+                        .map(|b| b.len())
+                        .unwrap_or(l.raw.len());
+                    format!("html(id=\"{}\", {sz}B)", l.id)
+                } else {
+                    l.raw.clone()
+                };
+                DckSummaryLayer {
+                    id: l.id.clone(),
+                    op: l.op.clone(),
+                    raw: compact_raw,
+                    visible: l.visible,
+                    group: l.group.clone(),
+                }
+            })
+            .collect();
+
+        Ok(DckAnalysis {
             format: "dck",
             width: self.width,
             height: self.height,
             dpi: self.dpi,
             layer_count: self.layers.len(),
-            layers: self
-                .layers
-                .iter()
-                .map(|l| DckSummaryLayer {
-                    id: l.id.clone(),
-                    op: l.op.clone(),
-                    raw: l.raw.clone(),
-                    visible: l.visible,
-                    group: l.group.clone(),
-                })
-                .collect(),
+            has_html,
+            html_layers,
+            layers,
+            html_sources,
+            html_exported,
+            html_bytes,
+        })
+    }
+}
+
+fn extract_raw_quoted_arg(raw: &str, key: &str) -> Option<String> {
+    let needle = format!("{key}=");
+    let start = raw.find(&needle)? + needle.len();
+    let rest = raw[start..].trim_start();
+    let q = rest.chars().next()?;
+    if q != '"' && q != '\'' {
+        return None;
+    }
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in rest[q.len_utf8()..].chars() {
+        if escaped {
+            match ch {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                other => out.push(other),
+            }
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == q {
+            return Some(out);
+        } else {
+            out.push(ch);
         }
     }
+    None
 }

@@ -1,6 +1,6 @@
 [package]
 name = "decia-kroma"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 description = "Headless, token-optimized image editing engine and MCP server for AI agents"
 

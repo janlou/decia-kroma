@@ -56,13 +56,16 @@ fn tools_schema() -> Value {
                         "region": { "type": "array", "items": { "type": "integer" }, "description": "[x,y,w,h] area hint" },
                         "pos": { "type": "string", "description": "Area hint: center|left|right|top|bottom|top_left|top_right|bottom_left|bottom_right|quiet_zone" },
                         "include_tiny": { "type": "boolean", "description": "Keep sub-0.05% color specks (default: false)" },
-                        "max_items": { "type": "integer", "description": "Max returned objects (default: 8, max: 32)" }
+                        "max_items": { "type": "integer", "description": "Max returned objects (default: 8, max: 32)" },
+                        "include_html": { "type": "boolean", "description": "For .dck/.psd with HTML layers, return embedded HTML source(s) in html_sources (default: false)" },
+                        "html_out": { "type": "string", "description": "For .dck/.psd with HTML layers, write the HTML source to this file path (low-token edit workflow)" },
+                        "html_layer": { "type": "string", "description": "Optional HTML layer ID to target with include_html/html_out" }
                     }
                 }
             },
             {
                 "name": "edit",
-                "description": "Execute a compact pipe-separated image editing pipeline in memory. Ops: load(path), use(id), update_layer(id,...), delete_layer(id), move_layer(id,index), toggle_layer(id,visible?), duplicate_layer(id,new_id?), group(name,id|from,to), align(h?,v?,gap?,id?), canvas(w,h,color,color_bottom?,angle?,radial?,dpi?), collage(srcs,w?,h?,cols?,gap?,pad?,radius?,bg?), split_compare(before,after,pos?,dir=v|h,w?,h?,line_w?,line_color?,label_a?,label_b?), resize(w,h), crop(x,y,w,h), smart_crop(w,h), crop_subject(pad?,mask?), scale_subject(scale,pos?,mask?,fill=auto|patch|smooth|none|#hex), replace_bg(color,color_bottom?,tol=16), rotate(deg), flip(h|v), clip(shape=circle|rounded,radius?), fade(dir=bottom|top|left|right|radial,start?,end?), transform(skew_x?,skew_y?,perspective?), pad(top,right?,bottom?,left?,color?), trim(tol?), inpaint(x,y,w,h|box|mask,fill=patch|smooth,precision=low|medium|high), adjust(brightness,contrast,sat,exposure,warmth,vibrance,hue,lightness,shadows,highlights,gamma,black,white,tint), auto_color(mode=levels|contrast|wb), replace_color(from,to,tol?), lut(path,strength?), fx(type=sepia|invert|posterize|threshold|duotone|pixelate|grain|chromatic|high_pass|emboss|halftone|motion_blur|radial_blur,amount?,angle?,color_a?,color_b?), blur(sigma), sharpen(amount), vignette(strength), grayscale(), remove_bg(threshold,mask), blur_bg(sigma,mask), defringe(radius=1,thresh=200), mask_op(mask,op=feather|dilate|erode|invert,radius?), layer_fx(shadow_dx?,shadow_dy?,shadow_blur?,shadow_color?,glow_blur?,glow_color?,stroke_w?,stroke_color?), overlay(src,pos|x,y,w,h,opacity,blend,mask?,clip?,radius?,stroke_color?,stroke_w?,fade?,fade_start?,fade_end?), qr(data,pos|x,y,size?,color?,bg?,margin?,quiet?,radius?), shape(type=rect|circle|ellipse|poly|star|triangle|diamond|pentagon|hexagon|octagon|ring|pill|heart|cross|line|arrow,x,y,w,h,color,stroke_color?,stroke_w?,points?,angle?,radius?), rect(x,y,w,h,color,radius), text(content,pos|x,y,size,color,margin,font,align=left|center|right,dir=auto|rtl|ltr,max_w,tracking=0,leading=0,stroke_color,stroke_w,bg_color?,bg_pad?,bg_radius?), watermark(text,size?,color?,angle?,spacing?,font?), save(id), export(path?,quality?,max_kb?,dpi?,close=false). load()/export() auto-handle .dck open-layer files and raster formats. Any layer op accepts id=name. Pass bare font='Name' (auto-resolved from OS fonts; do not scan font dirs).",
+                "description": "Execute a compact pipe-separated image editing pipeline in memory. Ops: load(path), use(id), update_layer(id,...), delete_layer(id), move_layer(id,index), toggle_layer(id,visible?), duplicate_layer(id,new_id?), group(name,id|from,to), align(h?,v?,gap?,id?), canvas(w,h,color,color_bottom?,angle?,radial?,dpi?), collage(srcs,w?,h?,cols?,gap?,pad?,radius?,bg?), split_compare(before,after,pos?,dir=v|h,w?,h?,line_w?,line_color?,label_a?,label_b?), resize(w,h), crop(x,y,w,h), smart_crop(w,h), crop_subject(pad?,mask?), scale_subject(scale,pos?,mask?,fill=auto|patch|smooth|none|#hex), replace_bg(color,color_bottom?,tol=16), rotate(deg), flip(h|v), clip(shape=circle|rounded,radius?), fade(dir=bottom|top|left|right|radial,start?,end?), transform(skew_x?,skew_y?,perspective?), pad(top,right?,bottom?,left?,color?), trim(tol?), inpaint(x,y,w,h|box|mask,fill=patch|smooth,precision=low|medium|high), adjust(brightness,contrast,sat,exposure,warmth,vibrance,hue,lightness,shadows,highlights,gamma,black,white,tint), auto_color(mode=levels|contrast|wb), replace_color(from,to,tol?), lut(path,strength?), fx(type=sepia|invert|posterize|threshold|duotone|pixelate|grain|chromatic|high_pass|emboss|halftone|motion_blur|radial_blur,amount?,angle?,color_a?,color_b?), blur(sigma), sharpen(amount), vignette(strength), grayscale(), remove_bg(threshold,mask), blur_bg(sigma,mask), defringe(radius=1,thresh=200), mask_op(mask,op=feather|dilate|erode|invert,radius?), layer_fx(shadow_dx?,shadow_dy?,shadow_blur?,shadow_color?,glow_blur?,glow_color?,stroke_w?,stroke_color?), html(code|src,id?,group?), overlay(src,pos|x,y,w,h,opacity,blend,mask?,clip?,radius?,stroke_color?,stroke_w?,fade?,fade_start?,fade_end?), qr(data,pos|x,y,size?,color?,bg?,margin?,quiet?,radius?), shape(type=rect|circle|ellipse|poly|star|triangle|diamond|pentagon|hexagon|octagon|ring|pill|heart|cross|line|arrow,x,y,w,h,color,stroke_color?,stroke_w?,points?,angle?,radius?), rect(x,y,w,h,color,radius), text(content,pos|x,y,size,color,margin,font,align=left|center|right,dir=auto|rtl|ltr,max_w,tracking=0,leading=0,stroke_color,stroke_w,bg_color?,bg_pad?,bg_radius?), watermark(text,size?,color?,angle?,spacing?,font?), save(id), export(path?,quality?,max_kb?,dpi?,close=false). load()/export() auto-handle .dck open-layer files and raster formats. Any layer op accepts id=name. Pass bare font='Name' (auto-resolved from OS fonts; do not scan font dirs).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -116,10 +119,19 @@ fn handle_tool_call(ws: &mut Workspace, name: &str, args: &Value) -> Value {
             if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
                 let lower = path.to_lowercase();
                 if lower.ends_with(".dck") || lower.ends_with(".psd") {
+                    let include_html = args
+                        .get("include_html")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let html_layer = args.get("html_layer").and_then(|v| v.as_str());
+                    let html_out = args.get("html_out").and_then(|v| v.as_str());
                     return match DckDocument::load_from_file(path) {
-                        Ok(doc) => match serde_json::to_string(&doc.to_analysis()) {
-                            Ok(s) => tool_text(s, false),
-                            Err(e) => tool_text(format!("Serialization error: {e}"), true),
+                        Ok(doc) => match doc.to_analysis_with_html(include_html, html_layer, html_out) {
+                            Ok(analysis) => match serde_json::to_string(&analysis) {
+                                Ok(s) => tool_text(s, false),
+                                Err(e) => tool_text(format!("Serialization error: {e}"), true),
+                            },
+                            Err(e) => tool_text(e, true),
                         },
                         Err(e) => tool_text(e, true),
                     };

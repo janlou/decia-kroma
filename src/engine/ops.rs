@@ -497,30 +497,22 @@ pub fn clip_rgba(img: &mut RgbaImage, shape: &str, radius: u32) {
             }
         }
     } else if radius > 0 {
-        let r = (radius as f32).min(wf * 0.5).min(hf * 0.5);
+        let hw = wf * 0.5;
+        let hh = hf * 0.5;
+        let r = (radius as f32).min(hw).min(hh);
         for y in 0..h {
-            let py = y as f32;
-            let cy = if py < r {
-                r - py
-            } else if py > hf - 1.0 - r {
-                py - (hf - 1.0 - r)
-            } else {
-                0.0
-            };
+            let qy = (y as f32 + 0.5 - hh).abs() - (hh - r);
             for x in 0..w {
-                let px_f = x as f32;
-                let cx = if px_f < r {
-                    r - px_f
-                } else if px_f > wf - 1.0 - r {
-                    px_f - (wf - 1.0 - r)
-                } else {
-                    0.0
-                };
-                if cx > 0.0 && cy > 0.0 {
-                    let dist = (cx * cx + cy * cy).sqrt();
-                    let cov = (r - dist + 0.5).clamp(0.0, 1.0);
-                    let px = img.get_pixel_mut(x, y);
-                    px[3] = ((px[3] as f32) * cov).round().clamp(0.0, 255.0) as u8;
+                let qx = (x as f32 + 0.5 - hw).abs() - (hw - r);
+                if qx > 0.0 || qy > 0.0 {
+                    let out = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+                    let inside = qx.max(qy).min(0.0);
+                    let sdf = out + inside - r;
+                    let cov = (0.5 - sdf).clamp(0.0, 1.0);
+                    if cov < 1.0 {
+                        let px = img.get_pixel_mut(x, y);
+                        px[3] = ((px[3] as f32) * cov).round().clamp(0.0, 255.0) as u8;
+                    }
                 }
             }
         }
@@ -537,7 +529,9 @@ pub fn draw_rect(
     radius: u32,
 ) {
     let (dw, dh) = dst.dimensions();
-    let r = radius.min(w / 2).min(h / 2) as f32;
+    let hw = w as f32 * 0.5;
+    let hh = h as f32 * 0.5;
+    let r = (radius as f32).min(hw).min(hh);
     let fa = color[3] as f32 / 255.0;
     if fa <= 0.0 {
         return;
@@ -548,6 +542,7 @@ pub fn draw_rect(
         if dy < 0 || dy >= dh as i32 {
             continue;
         }
+        let qy = (py as f32 + 0.5 - hh).abs() - (hh - r);
         for px in 0..w {
             let dx = x + px as i32;
             if dx < 0 || dx >= dw as i32 {
@@ -555,37 +550,28 @@ pub fn draw_rect(
             }
             let mut cov = 1.0f32;
             if r > 0.0 {
-                let cx = if (px as f32) < r {
-                    r - px as f32
-                } else if (px as f32) > (w as f32 - 1.0 - r) {
-                    px as f32 - (w as f32 - 1.0 - r)
-                } else {
-                    0.0
-                };
-                let cy = if (py as f32) < r {
-                    r - py as f32
-                } else if (py as f32) > (h as f32 - 1.0 - r) {
-                    py as f32 - (h as f32 - 1.0 - r)
-                } else {
-                    0.0
-                };
-                if cx > 0.0 && cy > 0.0 {
-                    let dist = (cx * cx + cy * cy).sqrt() - r;
-                    cov = (0.5 - dist).clamp(0.0, 1.0);
-                    if cov <= 0.0 {
-                        continue;
-                    }
+                let qx = (px as f32 + 0.5 - hw).abs() - (hw - r);
+                let out = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+                let inside = qx.max(qy).min(0.0);
+                let sdf = out + inside - r;
+                cov = (0.5 - sdf).clamp(0.0, 1.0);
+                if cov <= 0.004 {
+                    continue;
                 }
             }
-            let eff_a = fa * cov;
+            // Exact Porter-Duff source-over (straight RGBA) so transparent PSD layers have zero dark fringe
+            let sa = fa * cov;
             let bg = dst.get_pixel(dx as u32, dy as u32).0;
+            let da = bg[3] as f32 / 255.0;
+            let oa = sa + da * (1.0 - sa);
             let mut out = [0u8; 4];
-            for c in 0..3 {
-                let val = bg[c] as f32 * (1.0 - eff_a) + color[c] as f32 * eff_a;
-                out[c] = val.clamp(0.0, 255.0).round() as u8;
+            if oa > 0.0 {
+                for c in 0..3 {
+                    let val = (color[c] as f32 * sa + bg[c] as f32 * da * (1.0 - sa)) / oa;
+                    out[c] = val.clamp(0.0, 255.0).round() as u8;
+                }
             }
-            let out_a = (color[3] as f32 * cov).round().clamp(0.0, 255.0) as u8;
-            out[3] = bg[3].max(out_a);
+            out[3] = (oa * 255.0).round().clamp(0.0, 255.0) as u8;
             dst.put_pixel(dx as u32, dy as u32, Rgba(out));
         }
     }
@@ -648,7 +634,7 @@ pub fn take_font_warnings() -> Vec<String> {
     FONT_WARNINGS.with(|w| std::mem::take(&mut *w.borrow_mut()))
 }
 
-fn push_font_warning(msg: String) {
+pub fn push_font_warning(msg: String) {
     FONT_WARNINGS.with(|w| {
         let mut v = w.borrow_mut();
         if !v.contains(&msg) {

@@ -1,11 +1,12 @@
 use crate::engine::{
     analyze::analyze_rgba,
     color::{adjust_advanced, apply_cube_lut, apply_fx, auto_color, replace_color, AdjustParams},
-    doc::{DckDocument, DckLayer},
+    doc::{html_asset_key, DckDocument, DckLayer},
     geom::{
         apply_layer_fx, defringe_alpha, draw_rect_stroke, draw_shape, draw_watermark_grid,
         mask_op, pad_image, perspective_warp, rotate_any, skew_image, trim_image,
     },
+    html::render_html,
     inpaint::{build_hole_mask, harmonic_fill},
     inpaint_v2::content_aware_fill_precise,
     ops::{
@@ -54,12 +55,17 @@ fn split_top_level(input: &str, delim: char) -> Vec<String> {
     let mut cur = String::new();
     let mut in_quotes = false;
     let mut quote_char = '"';
+    let mut escaped = false;
     let mut depth = 0i32;
 
     for ch in input.chars() {
         if in_quotes {
             cur.push(ch);
-            if ch == quote_char {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == quote_char {
                 in_quotes = false;
             }
             continue;
@@ -95,14 +101,107 @@ fn split_top_level(input: &str, delim: char) -> Vec<String> {
     parts
 }
 
+fn looks_like_windows_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/'))
+        || s.starts_with("\\\\")
+}
+
 fn unquote(s: &str) -> String {
     let t = s.trim();
     if (t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')) {
         if t.len() >= 2 {
-            return t[1..t.len() - 1].to_string();
+            let inner = &t[1..t.len() - 1];
+            let q = t.as_bytes()[0] as char;
+            if inner.contains('\\') {
+                let is_win_path = looks_like_windows_path(inner);
+                let mut out = String::with_capacity(inner.len());
+                let mut chars = inner.chars();
+                while let Some(c) = chars.next() {
+                    if c == '\\' {
+                        match chars.next() {
+                            Some('n') if !is_win_path => out.push('\n'),
+                            Some('r') if !is_win_path => out.push('\r'),
+                            Some('t') if !is_win_path => out.push('\t'),
+                            Some(x) if x == q || x == '\\' => out.push(x),
+                            Some(x) => {
+                                out.push('\\');
+                                out.push(x);
+                            }
+                            None => out.push('\\'),
+                        }
+                    } else {
+                        out.push(c);
+                    }
+                }
+                return out;
+            }
+            return inner.to_string();
         }
     }
     t.to_string()
+}
+
+fn is_path_arg(step_name: &str, key: Option<&str>, pos: usize) -> bool {
+    match (step_name, key, pos) {
+        ("load", Some("path" | "src"), _) | ("load", None, 0) => true,
+        ("export", Some("path" | "dest"), _) | ("export", None, 0) => true,
+        ("overlay", Some("src" | "path"), _) | ("overlay", None, 0) => true,
+        ("lut", Some("path" | "src"), _) | ("lut", None, 0) => true,
+        ("html", Some("src" | "path"), _) => true,
+        ("collage", Some("srcs" | "paths"), _) | ("collage", None, 0) => true,
+        ("split_compare", Some("before" | "after"), _) | ("split_compare", None, 0 | 1) => true,
+        _ => false,
+    }
+}
+
+fn unquote_path(s: &str) -> String {
+    let t = s.trim();
+    let raw = if (t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')) {
+        if t.len() >= 2 {
+            let inner = &t[1..t.len() - 1];
+            let q = t.as_bytes()[0] as char;
+            if inner.contains('\\') {
+                let mut out = String::with_capacity(inner.len());
+                let mut chars = inner.chars();
+                while let Some(c) = chars.next() {
+                    if c == '\\' {
+                        match chars.next() {
+                            // Never turn \t, \n, \r into control chars in file paths.
+                            // Collapse \\ -> \ and unescape matching quote.
+                            Some(x) if x == q || x == '\\' => out.push(x),
+                            Some(x) => {
+                                out.push('\\');
+                                out.push(x);
+                            }
+                            None => out.push('\\'),
+                        }
+                    } else {
+                        out.push(c);
+                    }
+                }
+                out
+            } else {
+                inner.to_string()
+            }
+        } else {
+            t.to_string()
+        }
+    } else {
+        t.to_string()
+    };
+    // Strip file:// URI prefix if an agent passes a file URL as a path
+    let stripped = if let Some(rest) = raw.strip_prefix("file:///") {
+        let b = rest.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            rest.to_string()
+        } else {
+            format!("/{rest}")
+        }
+    } else {
+        raw
+    };
+    stripped.trim().to_string()
 }
 
 fn parse_step(raw: &str) -> Result<ParsedStep, String> {
@@ -129,12 +228,23 @@ fn parse_step(raw: &str) -> Result<ParsedStep, String> {
             if !is_quoted {
                 if let Some(eq) = trimmed_arg.find('=') {
                     let k = trimmed_arg[..eq].trim().to_lowercase();
-                    let v = unquote(&trimmed_arg[eq + 1..]);
+                    let raw_v = &trimmed_arg[eq + 1..];
+                    let v = if is_path_arg(&name, Some(&k), 0) {
+                        unquote_path(raw_v)
+                    } else {
+                        unquote(raw_v)
+                    };
                     named.insert(k, v);
                     continue;
                 }
             }
-            positional.push(unquote(trimmed_arg));
+            let pos = positional.len();
+            let v = if is_path_arg(&name, None, pos) {
+                unquote_path(trimmed_arg)
+            } else {
+                unquote(trimmed_arg)
+            };
+            positional.push(v);
         }
     }
 
@@ -321,10 +431,37 @@ pub fn execute_pipeline(ws: &mut Workspace, pipeline: &str) -> Result<PipeResult
                 let mut matched = 0usize;
                 for layer in active_doc.layers.iter_mut() {
                     if matches_layer_target(layer, target_id) {
-                        let (merged, layer_warns) = merge_step_args(&layer.raw, &step)?;
-                        layer.raw = merged;
-                        warnings.extend(layer_warns);
-                        matched += 1;
+                        if layer.op == "html"
+                            && (step.named.contains_key("src") || step.named.contains_key("code"))
+                        {
+                            let new_html = if let Some(p) = step.named.get("src") {
+                                if p.starts_with("html://") {
+                                    let bytes = active_doc
+                                        .assets
+                                        .get(p.as_str())
+                                        .ok_or_else(|| format!("Embedded HTML asset '{p}' not found"))?;
+                                    String::from_utf8(bytes.clone())
+                                        .map_err(|e| format!("Invalid UTF-8 in HTML asset '{p}': {e}"))?
+                                } else {
+                                    std::fs::read_to_string(p)
+                                        .map_err(|e| format!("Failed to read HTML '{p}': {e}"))?
+                                }
+                            } else {
+                                step.named.get("code").cloned().unwrap_or_default()
+                            };
+                            let key = html_asset_key(&layer.id);
+                            active_doc.assets.insert(key.clone(), new_html.into_bytes());
+                            if let Some(g) = step.named.get("group") {
+                                layer.group = if g.is_empty() { None } else { Some(g.clone()) };
+                            }
+                            layer.raw = format_html_layer_raw(&layer.id, layer.group.as_deref());
+                            matched += 1;
+                        } else {
+                            let (merged, layer_warns) = merge_step_args(&layer.raw, &step)?;
+                            layer.raw = merged;
+                            warnings.extend(layer_warns);
+                            matched += 1;
+                        }
                     }
                 }
                 if matched == 0 {
@@ -336,7 +473,16 @@ pub fn execute_pipeline(ws: &mut Workspace, pipeline: &str) -> Result<PipeResult
                 let target_id = get_arg(&step, "id", 0)
                     .ok_or_else(|| "delete_layer() requires layer id".to_string())?;
                 let before = active_doc.layers.len();
+                let removed_html_keys: Vec<String> = active_doc
+                    .layers
+                    .iter()
+                    .filter(|l| matches_layer_target(l, target_id) && l.op == "html")
+                    .map(|l| html_asset_key(&l.id))
+                    .collect();
                 active_doc.layers.retain(|l| !matches_layer_target(l, target_id));
+                for k in removed_html_keys {
+                    active_doc.assets.remove(&k);
+                }
                 if active_doc.layers.len() == before {
                     return Err(format!("Layer or group '{target_id}' not found in document"));
                 }
@@ -715,6 +861,12 @@ pub fn execute_pipeline(ws: &mut Workspace, pipeline: &str) -> Result<PipeResult
                 }
             }
             _ => {
+                let replacing_html = step.name == "html"
+                    && step
+                        .named
+                        .get("id")
+                        .map(|id| active_doc.layers.iter().any(|l| l.id == *id && l.op == "html"))
+                        .unwrap_or(false);
                 apply_single_step(
                     ws,
                     &mut current,
@@ -724,6 +876,9 @@ pub fn execute_pipeline(ws: &mut Workspace, pipeline: &str) -> Result<PipeResult
                     true,
                     &mut used_ws_id,
                 )?;
+                if replacing_html {
+                    current = Some(replay_doc(ws, &mut active_doc)?);
+                }
             }
         }
     }
@@ -841,7 +996,50 @@ pub fn render_psd_layers(
     for layer in &layers {
         let mut step = parse_step(&layer.raw)?;
         let is_base = matches!(step.name.as_str(), "canvas" | "load" | "collage" | "split_compare");
-        let is_additive = matches!(step.name.as_str(), "rect" | "shape" | "text" | "overlay" | "qr");
+        let is_additive = matches!(step.name.as_str(), "rect" | "shape" | "text" | "overlay" | "qr" | "html");
+
+        if step.name == "html" {
+            let (cw, ch) = composite
+                .as_ref()
+                .ok_or_else(|| format!("No active canvas for layer '{}'", layer.id))?
+                .dimensions();
+            let html_src = resolve_html_source(&step, doc, &layer.id)?;
+            let base_grp = layer.group.as_deref();
+            let rendered = render_html(&html_src, cw, ch, &layer.id, base_grp)?;
+            for hl in rendered.layers {
+                let (bw, bh) = hl.image.dimensions();
+                psd_layers.push(PsdLayer {
+                    name: hl.id,
+                    left: hl.left,
+                    top: hl.top,
+                    width: bw,
+                    height: bh,
+                    rgba: hl.image.into_raw(),
+                    opacity: hl.opacity,
+                    blend_key: *b"norm",
+                    visible: layer.visible && hl.visible,
+                    stroke: None,
+                    shadow: None,
+                    glow: None,
+                    text: None,
+                    folder_type: None,
+                });
+                psd_groups.push(hl.group);
+            }
+            if layer.visible {
+                if let Some(ref mut comp) = composite {
+                    for y in 0..ch {
+                        for x in 0..cw {
+                            let p = *rendered.composite.get_pixel(x, y);
+                            if p[3] > 0 {
+                                crate::engine::geom::blend_px(comp, x as i32, y as i32, p, 1.0);
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
 
         if is_base {
             if layer.visible {
@@ -1175,13 +1373,24 @@ pub fn render_psd_layers(
         psd_groups.push(None);
     }
 
-    // Wrap grouped layers in PSD folder dividers (bottom-to-top: </Layer group> before, folder header after)
-    let mut final_layers: Vec<PsdLayer> = Vec::with_capacity(psd_layers.len() + 8);
-    let mut active_group: Option<String> = None;
-    let mut group_any_visible = true;
+    // Wrap grouped layers in nested PSD folder dividers (supports '/' paths like "dashboard/header").
+    // Bottom-to-top PSD order: </Layer group> (3) opens a folder scope, folder header (1) closes it.
+    let mut final_layers: Vec<PsdLayer> = Vec::with_capacity(psd_layers.len() + 16);
+    let mut stack: Vec<(String, bool)> = Vec::new(); // (folder_name, any_child_visible)
     for (pl, grp) in psd_layers.into_iter().zip(psd_groups.into_iter()) {
-        if grp != active_group {
-            if let Some(gname) = active_group.take() {
+        let target: Vec<&str> = grp
+            .as_deref()
+            .map(|g| g.split('/').filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default();
+        let mut common = 0usize;
+        while common < stack.len() && common < target.len() && stack[common].0 == target[common] {
+            common += 1;
+        }
+        while stack.len() > common {
+            if let Some((gname, gvis)) = stack.pop() {
+                if let Some(parent) = stack.last_mut() {
+                    parent.1 |= gvis;
+                }
                 final_layers.push(PsdLayer {
                     name: gname,
                     left: 0,
@@ -1191,7 +1400,7 @@ pub fn render_psd_layers(
                     rgba: Vec::new(),
                     opacity: 255,
                     blend_key: *b"pass",
-                    visible: group_any_visible,
+                    visible: gvis,
                     stroke: None,
                     shadow: None,
                     glow: None,
@@ -1199,33 +1408,35 @@ pub fn render_psd_layers(
                     folder_type: Some(1),
                 });
             }
-            if let Some(ref gname) = grp {
-                final_layers.push(PsdLayer {
-                    name: "</Layer group>".to_string(),
-                    left: 0,
-                    top: 0,
-                    width: 0,
-                    height: 0,
-                    rgba: Vec::new(),
-                    opacity: 255,
-                    blend_key: *b"norm",
-                    visible: true,
-                    stroke: None,
-                    shadow: None,
-                    glow: None,
-                    text: None,
-                    folder_type: Some(3),
-                });
-                active_group = Some(gname.clone());
-                group_any_visible = false;
-            }
         }
-        if active_group.is_some() {
-            group_any_visible |= pl.visible;
+        for &seg in &target[common..] {
+            final_layers.push(PsdLayer {
+                name: "</Layer group>".to_string(),
+                left: 0,
+                top: 0,
+                width: 0,
+                height: 0,
+                rgba: Vec::new(),
+                opacity: 255,
+                blend_key: *b"norm",
+                visible: true,
+                stroke: None,
+                shadow: None,
+                glow: None,
+                text: None,
+                folder_type: Some(3),
+            });
+            stack.push((seg.to_string(), false));
+        }
+        if let Some(top) = stack.last_mut() {
+            top.1 |= pl.visible;
         }
         final_layers.push(pl);
     }
-    if let Some(gname) = active_group {
+    while let Some((gname, gvis)) = stack.pop() {
+        if let Some(parent) = stack.last_mut() {
+            parent.1 |= gvis;
+        }
         final_layers.push(PsdLayer {
             name: gname,
             left: 0,
@@ -1235,7 +1446,7 @@ pub fn render_psd_layers(
             rgba: Vec::new(),
             opacity: 255,
             blend_key: *b"pass",
-            visible: group_any_visible,
+            visible: gvis,
             stroke: None,
             shadow: None,
             glow: None,
@@ -1282,6 +1493,7 @@ fn allowed_params_for_op(op: &str) -> Option<&'static [&'static str]> {
             "data", "text", "pos", "x", "y", "size", "w", "color", "bg", "bg_color", "margin",
             "quiet", "radius",
         ]),
+        "html" => Some(&["code", "src"]),
         "collage" => Some(&["srcs", "w", "h", "cols", "gap", "pad", "radius", "bg", "color"]),
         "split_compare" => Some(&[
             "before", "after", "pos", "dir", "w", "h", "line_w", "line_color", "label_a",
@@ -2814,6 +3026,54 @@ fn apply_single_step(
 
                 draw_text_opts(img, content, x, y, &opts)?;
             }
+            "html" => {
+                let img = current.as_mut().ok_or("No active image/canvas for html()")?;
+                let (cw, ch) = img.dimensions();
+                let lid_owned = step
+                    .named
+                    .get("id")
+                    .cloned()
+                    .unwrap_or_else(|| active_doc.next_layer_id());
+                let html_src = resolve_html_source(&step, active_doc, &lid_owned)?;
+                let base_grp = step.named.get("group").map(|s| s.as_str());
+                let rendered = render_html(&html_src, cw, ch, &lid_owned, base_grp)?;
+                for y in 0..ch {
+                    for x in 0..cw {
+                        let p = *rendered.composite.get_pixel(x, y);
+                        if p[3] > 0 {
+                            crate::engine::geom::blend_px(img, x as i32, y as i32, p, 1.0);
+                        }
+                    }
+                }
+                for wmsg in rendered.warnings {
+                    crate::engine::ops::push_font_warning(wmsg);
+                }
+                if record_layer {
+                    // Store HTML source inside doc.assets so .dck is 100% self-contained
+                    let key = html_asset_key(&lid_owned);
+                    active_doc.assets.insert(key, html_src.into_bytes());
+                    let grp = step.named.get("group").cloned();
+                    let compact_raw = format_html_layer_raw(&lid_owned, grp.as_deref());
+                    if let Some(existing) = active_doc
+                        .layers
+                        .iter_mut()
+                        .find(|l| l.id == lid_owned && l.op == "html")
+                    {
+                        existing.raw = compact_raw;
+                        existing.group = grp;
+                        existing.visible = true;
+                    } else {
+                        active_doc.layers.push(DckLayer {
+                            id: lid_owned,
+                            op: "html".to_string(),
+                            raw: compact_raw,
+                            visible: true,
+                            group: grp,
+                        });
+                    }
+                    return Ok(());
+                }
+            }
             other => {
                 return Err(format!("Unknown pipeline operation: '{other}'"));
             }
@@ -2834,4 +3094,36 @@ fn apply_single_step(
         });
     }
     Ok(())
+}
+
+fn format_html_layer_raw(id: &str, group: Option<&str>) -> String {
+    let key = html_asset_key(id);
+    if let Some(g) = group {
+        format!("html(src=\"{key}\",id=\"{id}\",group=\"{g}\")")
+    } else {
+        format!("html(src=\"{key}\",id=\"{id}\")")
+    }
+}
+
+fn resolve_html_source(step: &ParsedStep, doc: &DckDocument, layer_id: &str) -> Result<String, String> {
+    if let Some(path) = step.named.get("src") {
+        if path.starts_with("html://") {
+            if let Some(bytes) = doc.assets.get(path.as_str()) {
+                return String::from_utf8(bytes.clone())
+                    .map_err(|e| format!("Invalid UTF-8 in HTML asset '{path}': {e}"));
+            }
+        } else {
+            return std::fs::read_to_string(path)
+                .map_err(|e| format!("Failed to read HTML '{path}': {e}"));
+        }
+    }
+    if let Some(code) = get_arg(step, "code", 0) {
+        return Ok(code.to_string());
+    }
+    let fallback_key = html_asset_key(layer_id);
+    if let Some(bytes) = doc.assets.get(&fallback_key) {
+        return String::from_utf8(bytes.clone())
+            .map_err(|e| format!("Invalid UTF-8 in HTML asset '{fallback_key}': {e}"));
+    }
+    Err("html() requires code string or src=path".to_string())
 }

@@ -304,25 +304,30 @@ pub fn apply_layer_fx(
     canvas
 }
 
-fn blend_px(dst: &mut RgbaImage, x: i32, y: i32, color: Rgba<u8>, cov: f32) {
+pub fn blend_px(dst: &mut RgbaImage, x: i32, y: i32, color: Rgba<u8>, cov: f32) {
     let (w, h) = dst.dimensions();
     if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 {
         return;
     }
-    let a = (color[3] as f32 / 255.0) * cov.clamp(0.0, 1.0);
-    if a <= 0.001 {
+    let sa = (color[3] as f32 / 255.0) * cov.clamp(0.0, 1.0);
+    if sa <= 0.001 {
         return;
     }
     let bg = dst.get_pixel(x as u32, y as u32).0;
+    let da = bg[3] as f32 / 255.0;
+    let oa = sa + da * (1.0 - sa);
     let mut out = [0u8; 4];
-    for c in 0..3 {
-        out[c] = (bg[c] as f32 * (1.0 - a) + color[c] as f32 * a).round().clamp(0.0, 255.0) as u8;
+    if oa > 0.0 {
+        for c in 0..3 {
+            let v = (color[c] as f32 * sa + bg[c] as f32 * da * (1.0 - sa)) / oa;
+            out[c] = v.round().clamp(0.0, 255.0) as u8;
+        }
     }
-    out[3] = bg[3].max((a * 255.0).round() as u8);
+    out[3] = (oa * 255.0).round().clamp(0.0, 255.0) as u8;
     dst.put_pixel(x as u32, y as u32, Rgba(out));
 }
 
-fn point_in_poly(px: f32, py: f32, pts: &[(f32, f32)]) -> bool {
+pub fn point_in_poly(px: f32, py: f32, pts: &[(f32, f32)]) -> bool {
     let mut inside = false;
     let n = pts.len();
     let mut j = n.saturating_sub(1);
@@ -337,7 +342,7 @@ fn point_in_poly(px: f32, py: f32, pts: &[(f32, f32)]) -> bool {
     inside
 }
 
-fn dist_to_segment(px: f32, py: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
+pub fn dist_to_segment(px: f32, py: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
     let vx = b.0 - a.0;
     let vy = b.1 - a.1;
     let len2 = vx * vx + vy * vy;
